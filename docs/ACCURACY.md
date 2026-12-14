@@ -88,8 +88,25 @@ GW-BASIC's object driver (`ON COLLISION`; AT.BAS on `GWB1.IMD`): when two object
 it clears a scratch area, blits one object in, sets AH=16h AL=3 and kmask 0101 (AH=12h, BH/BL),
 blits the other in transparently and tests AH=24h bit 0x0004. Over 12,000 frames of AT.BAS that
 is 77 checks, 49 hits and 28 misses (boxes overlapping, faces not touching); with the old
-always-set bit all 77 were hits. Which nibble is mask and which value is a guess that GW-BASIC's
-0101 cannot tell apart; so is packet mode bit 0x0400, read as MAME's "invert collision flag".
+always-set bit all 77 were hits. The Mindset Software Developer's Guide (in thePublicer/mindset-c, `doc/`; also on bitsavers)
+confirms the pattern: SET COLLISION PATTERN (AH=12h) takes the pattern in BL and a don't-care mask
+in BH (0 bits are ignored, so mask 0 collides after every blit); the BIOS stores them as the
+packet's kmask with BH in the high byte. Packet mode bit 0x0400 is still a guess (MAME's "invert
+collision flag"; no known user).
+
+A collision also raises the GCP interrupt, with or without the task-done interrupt: the guide says
+"The system makes a collision interrupt call at the end of a BLT operation that caused a
+collision", and GCP WAIT (AH=18h) returns per-blit collision bits that the BIOS only records in
+its interrupt path (F800:3ED0). The guide's interrupt table lists one shared "Keyboard/GCP"
+interrupt, which matches the wiring above. AH=16h's three flags are, per the guide, bit 0 clip
+detect (done by the BIOS in software), bit 1 collision detect, bit 2 task-done interrupt. AH=24h
+status: bit 0 idle, bit 1 "system flag", bit 2 collision. During boot the BIOS ends a run of
+one-pixel blits at all 16 shifts with one that has collision detection on and mask 0; it collides,
+and the BIOS acknowledges the interrupt once its interrupts are on (+23 instructions in the DOS
+boot). AT.BAS gets one interrupt per collision (49 in 12,000 frames).
+
+SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
+transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.
 SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simulator (palette,
 face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
 faster (item 7).

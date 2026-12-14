@@ -63,7 +63,7 @@ pub struct Gcp {
     pub log: bool,
     pub blits: u64,
     /// Completion interrupt, latched by a command with global-mode bit
-    /// 0x0002 and cleared by any write to port 0x8340. Per the BIOS's INT3
+    /// 0x0002 or by a detected collision, and cleared by any write to port 0x8340. Per the BIOS's INT3
     /// handler (F800:14D0) it shares the system MCU's line to the 80186
     /// INT3 and reads back as the system MCU's P1.7, active low (MCU
     /// command 0x00 returns P1).
@@ -138,7 +138,11 @@ impl Gcp {
         // Raw CPU word, so these are the high byte of the big-endian status.
         let st = m.rd(0xBFD74) | 0x0300 | if self.collided { 0x0400 } else { 0 };
         m.wr(0xBFD74, st);
-        if global_mode & 0x0002 != 0 {
+        // The Developer's Guide: "The system makes a collision interrupt call
+        // at the end of a BLT operation that caused a collision", whether or
+        // not the task-done interrupt is on; the BIOS records GCP WAIT's
+        // per-blit collision bits only in that interrupt (F800:3ED0).
+        if global_mode & 0x0002 != 0 || self.collided {
             self.irq = true;
         }
         ops + 2
@@ -370,6 +374,7 @@ mod tests {
             let copied = gmode != 0x0501;
             assert_eq!(m.0[0x30000] == 0x12, copied, "gmode {gmode:04X}");
             assert_eq!(g.irq, irq, "gmode {gmode:04X}");
+            assert!(!g.collided);
         }
     }
 
@@ -387,8 +392,12 @@ mod tests {
         }
         put_be(&mut m, 0x20000, src);
         put_be(&mut m, 0x30000, dst);
-        Gcp::default().trigger(&mut m);
-        m.0[0xBFD75] & 0x04 != 0
+        let mut g = Gcp::default();
+        g.trigger(&mut m);
+        let hit = m.0[0xBFD75] & 0x04 != 0;
+        // A collision raises the GCP interrupt even without global mode 0007.
+        assert_eq!(g.irq, hit);
+        hit
     }
 
     #[test]
