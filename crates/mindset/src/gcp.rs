@@ -17,7 +17,9 @@
 //! object collisions (AT.BAS) are built on it.
 //!
 //! The blit runs to completion before the triggering OUT finishes (the
-//! RTL holds the I/O acknowledge, MAME runs it synchronously).
+//! RTL holds the I/O acknowledge, MAME runs it synchronously). On the board
+//! the CPU keeps running during a blit: the GCP's BUSY pin drives the
+//! 80186's TEST pin, so the BIOS's WAIT instructions are what stall it.
 
 /// Raw (CPU little-endian) 16-bit memory access at any byte address.
 pub trait GcpMem {
@@ -62,11 +64,12 @@ pub struct Packet {
 pub struct Gcp {
     pub log: bool,
     pub blits: u64,
-    /// Completion interrupt, latched by a command with global-mode bit
-    /// 0x0002 or by a detected collision, and cleared by any write to port 0x8340. Per the BIOS's INT3
-    /// handler (F800:14D0) it shares the system MCU's line to the 80186
-    /// INT3 and reads back as the system MCU's P1.7, active low (MCU
-    /// command 0x00 returns P1).
+    /// The GCP's INTR pin, latched by a command with global-mode bit 0x0002
+    /// or by a detected collision, and cleared by any write to port 0x8340.
+    /// Schematic (CPU board, bitsavers): the GCP (U43, "RHB") INTR pin is
+    /// "-RHB INTR", which goes to the 8042's P1.7 and, NANDed with the
+    /// 8042's P2.7 "-KB INTR" (U56), to the 80186's INT3; port 0x8340 is
+    /// "-RHB IRST" (U20 decodes 8300 CA / 8320 RP CS / 8340 IRST).
     pub irq: bool,
     /// Set during a collision-detecting blit when a hit is found.
     collided: bool,

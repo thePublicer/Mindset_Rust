@@ -71,7 +71,7 @@ port 0x8322, waiting for the done bit and reading nothing back). It looks like a
 
 Global mode 0x0007 (INT EFh AH=16h with AL bit 2, which toggles bit 0x0002) runs the same blit as
 0x0005 and then raises the GCP interrupt, which the FPGA core and MAME do not model. The wiring
-here follows the BIOS's INT3 handler (F800:14D0): when the system MCU has no event of its own it
+here follows the BIOS's INT3 handler (F800:14D0) and is confirmed by the schematics (below): when the system MCU has no event of its own it
 sends MCU command 0x00, which returns the MCU's P1 pins; P1.7 low means the GCP interrupt, which it
 acknowledges by writing port 0x8340 and then runs its completion code (F800:3ED0), which calls the
 ES:BX callback from AH=16h. So the latch drives INT3 alongside the MCU, reads as P1.7 low, and is
@@ -115,6 +115,19 @@ those waits for up to a frame, and nothing seen so far shows that the real machi
 one-pixel blits at all 16 shifts with one that has collision detection on and mask 0; it collides,
 and the BIOS acknowledges the interrupt once its interrupts are on (+23 instructions in the DOS
 boot). AT.BAS gets one interrupt per collision (49 in 12,000 frames).
+
+The CPU-board schematics on bitsavers (`pdf/mindset/schematic_set/cpu_*.tif`, 2024 scans) confirm
+the wiring. The GCP is U43, a socketed 40-pin custom chip labelled "RHB" with an 8086-style
+multiplexed bus. U20 (74LS155) splits the GCP select (8300-837F, PCS6) by A5/A6 into "-RHB CA"
+(8300, channel attention: the trigger), "-RP CS" (8320, display processor) and "-RHB IRST" (8340,
+interrupt reset). The GCP's INTR pin is "-RHB INTR" (10K pull-up); it goes to the 8042's P1.7
+(pin 39) and, with the 8042's P2.7 "-KB INTR", into a 74LS00 NAND (U56) whose output is the
+80186's INT3. The 8042 firmware never reads P1.7 to raise P2.7, so this gate is what delivers the
+GCP interrupt. The I/O map calls 8300-831E "RHB CHANNEL ATTN." One thing not modelled: the GCP's
+BUSY pin drives the 80186's TEST pin through an inverter, so on the board the CPU runs on during
+a blit and the BIOS's WAIT instructions (before it rewrites the packet) stall until the GCP is
+idle. Here a blit finishes during the OUT that starts it, with its time charged to the CPU there,
+so WAIT never waits.
 
 SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
 transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.

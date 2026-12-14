@@ -167,6 +167,7 @@ impl Board {
             self.fdc.int || self.iotrap.int || self.rs232.irq(),
             self.vdp.irq_vblank(),
             self.vdp.irq_scanline(),
+            // U56: INT3 = NAND(-KB INTR = 8042 P2.7, -RHB INTR = GCP).
             self.sys.p2_pins() & 0x80 == 0 || self.gcp.irq,
         ]
     }
@@ -475,7 +476,7 @@ impl Board {
                 self.stall += ops * GCP_CLOCKS_PER_OP;
             }
             0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
-            // GCP interrupt acknowledge (the BIOS writes 0 here).
+            // "-RHB IRST": GCP interrupt reset (the BIOS writes 0 here).
             0x8340 | 0x8341 => self.gcp.irq = false,
             _ => {}
         }
