@@ -139,6 +139,7 @@ impl Board {
     }
 
     pub fn reset(&mut self) {
+        self.gcp.irq = false;
         self.vdp.reset();
         self.iotrap.reset();
         self.fdc.reset();
@@ -166,7 +167,7 @@ impl Board {
             self.fdc.int || self.iotrap.int || self.rs232.irq(),
             self.vdp.irq_vblank(),
             self.vdp.irq_scanline(),
-            self.sys.p2_pins() & 0x80 == 0,
+            self.sys.p2_pins() & 0x80 == 0 || self.gcp.irq,
         ]
     }
 
@@ -232,6 +233,7 @@ impl Board {
                     let mut pins = SysPins {
                         kbd_tx: self.kbd.p2 & 0x40 != 0,
                         fdc_int: self.fdc.int,
+                        gcp_irq: self.gcp.irq,
                     };
                     let n = self.sys.step(&mut pins);
                     self.sys_t += n as u64 * sys_cyc;
@@ -473,6 +475,8 @@ impl Board {
                 self.stall += ops * GCP_CLOCKS_PER_OP;
             }
             0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
+            // GCP interrupt acknowledge (the BIOS writes 0 here).
+            0x8340 | 0x8341 => self.gcp.irq = false,
             _ => {}
         }
     }
@@ -553,9 +557,18 @@ impl Bus for Board {
 struct SysPins {
     kbd_tx: bool,
     fdc_int: bool,
+    gcp_irq: bool,
 }
 
 impl Pins for SysPins {
+    /// P1.7 reads the GCP interrupt (low = pending); the rest float high.
+    fn p1_in(&mut self) -> u8 {
+        if self.gcp_irq {
+            0x7F
+        } else {
+            0xFF
+        }
+    }
     fn t0(&mut self) -> bool {
         self.kbd_tx
     }

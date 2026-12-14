@@ -63,12 +63,23 @@ the FPGA core's reconstruction, not a measured response.
 
 ## GCP global modes
 
-The blitter runs global modes 0x0005 and 0x0101 (as the FPGA core and MAME do) and only sets the
-done bits for anything else. The BIOS also issues 0x0501: in the INT 10h mode set (F800:4678, over
+The blitter runs global modes 0x0005 and 0x0101 (as the FPGA core and MAME do), plus 0x0007 (below),
+and only sets the done bits for anything else. The BIOS also issues 0x0501: in the INT 10h mode set (F800:4678, over
 a stale packet, without waiting) and before drawing a character (F800:2ABE, after writing 0x05xx to
 port 0x8322, waiting for the done bit and reading nothing back). It looks like a reset/sync, so
-"done at once" is what it needs; a plain DOS boot issues it three times. The BIOS can also toggle
-the global mode to 0x0007 (F800:3E07); nothing seen so far uses that.
+"done at once" is what it needs; a plain DOS boot issues it three times. 
+
+Global mode 0x0007 (INT EFh AH=16h with AL bit 2, which toggles bit 0x0002) runs the same blit as
+0x0005 and then raises the GCP interrupt, which the FPGA core and MAME do not model. The wiring
+here follows the BIOS's INT3 handler (F800:14D0): when the system MCU has no event of its own it
+sends MCU command 0x00, which returns the MCU's P1 pins; P1.7 low means the GCP interrupt, which it
+acknowledges by writing port 0x8340 and then runs its completion code (F800:3ED0), which calls the
+ES:BX callback from AH=16h. So the latch drives INT3 alongside the MCU, reads as P1.7 low, and is
+cleared by a write to 0x8340. No Mindset software found so far turns it on (SAMPLE2 and FRIEZE call
+AH=16h with AL=0); a copy of SAMPLE2 patched to AL=4 runs normally with every fill interrupting
+and being acknowledged. Not modelled: collision detection (packet mode bit 0x0080; the status
+word always gets 0x0700, including what MAME calls the collision bit 0x0400, so the BIOS records a
+collision after every interrupting blit), and any delay before the interrupt (blits are instant).
 SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simulator (palette,
 face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
 faster (item 7).

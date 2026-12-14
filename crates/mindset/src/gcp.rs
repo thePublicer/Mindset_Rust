@@ -6,6 +6,10 @@
 //! copy, or general bit-shifted ROP blit with masks and transparency),
 //! then ORs 0x0700 into the status word at 0xBFD74.
 //!
+//! Global-mode bit 0x0002 (0x0007, set by INT EFh AH=16h AL bit 2) also
+//! raises the GCP interrupt when the command finishes. The FPGA core has
+//! no GCP interrupt; this follows the BIOS (see `irq`).
+//!
 //! The blit runs to completion before the triggering OUT finishes (the
 //! RTL holds the I/O acknowledge, MAME runs it synchronously).
 
@@ -52,6 +56,12 @@ pub struct Packet {
 pub struct Gcp {
     pub log: bool,
     pub blits: u64,
+    /// Completion interrupt, latched by a command with global-mode bit
+    /// 0x0002 and cleared by any write to port 0x8340. Per the BIOS's INT3
+    /// handler (F800:14D0) it shares the system MCU's line to the 80186
+    /// INT3 and reads back as the system MCU's P1.7, active low (MCU
+    /// command 0x00 returns P1).
+    pub irq: bool,
 }
 
 impl Gcp {
@@ -66,7 +76,8 @@ impl Gcp {
         let global_mode = sw(rd(m, 0xBFD76, &mut ops));
         let packet_adr = sw(rd(m, 0xBFD78, &mut ops));
         let packet_seg = sw(rd(m, 0xBFD7A, &mut ops));
-        if global_mode == 0x0005 || global_mode == 0x0101 {
+        let base_mode = global_mode & !0x0002;
+        if base_mode == 0x0005 || base_mode == 0x0101 {
             let mut w = [0u16; 14];
             for (i, slot) in w.iter_mut().enumerate() {
                 *slot = sw(rd(
@@ -105,6 +116,9 @@ impl Gcp {
         }
         let st = m.rd(0xBFD74) | 0x0700;
         m.wr(0xBFD74, st);
+        if global_mode & 0x0002 != 0 {
+            self.irq = true;
+        }
         ops + 2
     }
 
@@ -283,6 +297,32 @@ mod tests {
         Gcp::default().trigger(&mut m);
         assert_eq!(&m.0[0x30000..0x30004], &[0x12, 0x34, 0x56, 0x78]);
         assert_eq!(m.0[0xBFD75] & 0x07, 0x07);
+    }
+
+    #[test]
+    fn interrupt_mode_blits_and_raises_irq() {
+        for (gmode, irq) in [
+            (0x0005, false),
+            (0x0007, true),
+            (0x0103, true),
+            (0x0501, false),
+        ] {
+            let mut m = Flat(vec![0; 0x100000]);
+            put_be(&mut m, 0xBFD76, gmode);
+            put_be(&mut m, 0xBFD7A, 0x1000);
+            let pkt = [
+                0x0100, 0x0000, 15, 0x0000, 15, 32, 1, 0, 0, 0xFFFF, 0x2000, 0x3000, 0xFFFF, 0,
+            ];
+            for (i, w) in pkt.iter().enumerate() {
+                put_be(&mut m, 0x10000 + 2 * i, *w);
+            }
+            m.0[0x20000..0x20004].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            let mut g = Gcp::default();
+            g.trigger(&mut m);
+            let copied = gmode != 0x0501;
+            assert_eq!(m.0[0x30000] == 0x12, copied, "gmode {gmode:04X}");
+            assert_eq!(g.irq, irq, "gmode {gmode:04X}");
+        }
     }
 
     #[test]
