@@ -15,7 +15,8 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [x] Host gamepad -> joystick (gilrs); `--type` scripted keyboard input
 - [x] SASI hard disk (Slot 2): boots DOS from `C:` with the Hard Disk BIOS v1.02 cart, writes
       persist; Mindset II BIOS detects the drive
-- [x] Joystick verified in Vyper (steering + fire, `--joy`)
+- [x] Joystick verified in Vyper (steering + fire, `--joy`), and play-tested on macOS with a
+      Switch Pro Controller: no phantom input, held fire registers
 
 ## Hardware still missing
 
@@ -27,9 +28,7 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.
 - [ ] **Mouse** host input (the matrix decodes it; the window does not feed it yet).
-- [ ] **Gamepad play-test**: the Switch Pro Controller reads cleanly through GameController
-      on macOS (no input when idle); still to play Vyper with it, and to try gilrs pads on
-      Linux/Windows.
+- [ ] **Gamepads on Linux/Windows**: try gilrs pads there (macOS is play-tested).
 
 ## Accuracy
 
