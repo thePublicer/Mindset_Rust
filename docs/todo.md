@@ -10,18 +10,21 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [x] Keyboard matrix input (typing at the DOS prompt)
 - [x] Audio: DACs + RTL filter chain, live output (cpal), `--wav`, stereo module, RTL sound
       tests ported (`crates/mindset/tests/sound.rs`)
+- [x] Cartridge NVRAM (pure + 4 KB hybrid, save files), split LO/HI EPROM loading; Hard Disk
+      BIOS v1.02 installs; NV-RAMDISK formats and keeps files across runs
+- [x] Host gamepad -> joystick (gilrs); `--type` scripted keyboard input
 
 ## Hardware still missing
 
-- [ ] **Cartridge NVRAM** (`--cart1-nvram` / `--cart2-nvram`, pure and 4 KB hybrid).
-      DOS's AUTOEXEC currently fails with "Bad command" because the NV-RAMDISK cart is absent.
 - [ ] **SASI hard disk** (Slot 2, 0x8100): port `mindset_sasi.sv`, Xebec geometry types 0/2/3,
       `--hd <img>`; the Mindset II BIOS has the fixed-disk code built in.
 - [ ] **RS-232 module** (Slot 1, 0x80C0): INS8250 port, loopback and TCP bridge like the
       MiSTer simulator.
-- [ ] **Split cartridge EPROMs** (`--cart1-lo/--cart1-hi`) and the hard-disk cart ROM pair.
-- [ ] **Mouse / joystick** host input (the matrix already decodes them; the window does not
-      feed them).
+- [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
+      FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
+      cart is addressed (banking?) and model it.
+- [ ] **Mouse** host input (the matrix decodes it; the window does not feed it yet).
+- [ ] **Gamepad on real hardware**: test with a connected pad and joystick-driven software.
 
 ## Accuracy
 
@@ -38,6 +41,7 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 
 - [ ] GW-BASIC (A: = DOS, B: = `GWB1.IMD`), including `SOUND` / `PLAY`
 - [ ] `sound_editor.exe` (needs a FAT image with it on, or host-folder disk support)
+- [ ] Hard Disk BIOS `X217` (x1.27) cart, and both carts with a SASI disk once Slot 2 exists
 - [ ] `PCPB1.IMD`
 - [ ] Lumena, 4-Point Graphics, Time Arts, Art Designer, Mindset demos
 - [ ] Stereo-aware software with `--stereo` (L/R separation)

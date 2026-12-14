@@ -119,6 +119,15 @@ pub fn run(
     )
     .map_err(|e| e.to_string())?;
 
+    #[cfg(feature = "gamepad")]
+    let mut pads = match crate::gamepad::Gamepads::open() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("gamepad support disabled: {e}");
+            None
+        }
+    };
+
     let frame_time = Duration::from_nanos(TU_FRAME * 1_000_000_000 / TU_PER_SEC);
     let mut next = Instant::now();
     let mut held: Vec<HK> = Vec::new();
@@ -141,6 +150,10 @@ pub fn run(
             }
         }
         held = now_held;
+        #[cfg(feature = "gamepad")]
+        if let Some(p) = &mut pads {
+            m.board.keys.joystick = p.poll();
+        }
 
         m.run_frame();
         n += 1;

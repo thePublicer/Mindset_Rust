@@ -210,3 +210,140 @@ impl KeyMatrix {
         }
     }
 }
+
+/// US-layout key (and whether Shift is needed) for a typed character.
+/// `'\n'` is Return, `'\x1b'` Escape, `'\t'` Tab, `'\x08'` Backspace.
+pub fn char_key(c: char) -> Option<(Key, bool)> {
+    use keys::*;
+    const LETTERS: [Key; 26] = [
+        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    ];
+    const DIGITS: [Key; 10] = [N0, N1, N2, N3, N4, N5, N6, N7, N8, N9];
+    Some(match c {
+        'a'..='z' => (LETTERS[c as usize - 'a' as usize], false),
+        'A'..='Z' => (LETTERS[c as usize - 'A' as usize], true),
+        '0'..='9' => (DIGITS[c as usize - '0' as usize], false),
+        ')' => (N0, true),
+        '!' => (N1, true),
+        '@' => (N2, true),
+        '#' => (N3, true),
+        '$' => (N4, true),
+        '%' => (N5, true),
+        '^' => (N6, true),
+        '&' => (N7, true),
+        '*' => (N8, true),
+        '(' => (N9, true),
+        ' ' => (SPACE, false),
+        '\n' => (RETURN, false),
+        '\t' => (TAB, false),
+        '\x1b' => (ESC, false),
+        '\x08' => (BACKSPACE, false),
+        '-' => (MINUS, false),
+        '_' => (MINUS, true),
+        '=' => (EQUALS, false),
+        '+' => (EQUALS, true),
+        '[' => (LBRACKET, false),
+        '{' => (LBRACKET, true),
+        ']' => (RBRACKET, false),
+        '}' => (RBRACKET, true),
+        '\\' => (BACKSLASH, false),
+        '|' => (BACKSLASH, true),
+        ';' => (SEMICOLON, false),
+        ':' => (SEMICOLON, true),
+        '\'' => (QUOTE, false),
+        '"' => (QUOTE, true),
+        ',' => (COMMA, false),
+        '<' => (COMMA, true),
+        '.' => (PERIOD, false),
+        '>' => (PERIOD, true),
+        '/' => (SLASH, false),
+        '?' => (SLASH, true),
+        '`' => (GRAVE, false),
+        '~' => (GRAVE, true),
+        _ => return None,
+    })
+}
+
+/// Types text into the matrix, one key per `2 * HOLD + 1` frames (press,
+/// then release), for scripted/headless runs. Call [`Typer::frame`] once per
+/// video frame.
+#[derive(Default)]
+pub struct Typer {
+    queue: std::collections::VecDeque<(Key, bool)>,
+    phase: u32,
+}
+
+impl Typer {
+    const HOLD: u32 = 4;
+
+    /// Queue `text`; characters without a key are skipped and returned.
+    pub fn push(&mut self, text: &str) -> Vec<char> {
+        let mut bad = Vec::new();
+        for c in text.chars() {
+            match char_key(c) {
+                Some(k) => self.queue.push_back(k),
+                None => bad.push(c),
+            }
+        }
+        bad
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    pub fn frame(&mut self, m: &mut KeyMatrix) {
+        let Some(&(key, shift)) = self.queue.front() else {
+            return;
+        };
+        // Shift goes down a frame before the key and up a frame after it,
+        // so the keyboard MCU never sees the key unshifted.
+        let p = self.phase;
+        m.set(key, (1..=Self::HOLD).contains(&p));
+        if shift {
+            m.set(keys::LSHIFT, p <= Self::HOLD + 1);
+        }
+        self.phase += 1;
+        if self.phase == 2 * Self::HOLD + 1 {
+            self.phase = 0;
+            self.queue.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joystick_scan_matches_rtl() {
+        // mindset_kbd.sv: joystick on !src[13], active-low
+        // [5:0] = B2, B1, Right, Left, Down, Up.
+        let mut m = KeyMatrix::default();
+        let sel = !(1u16 << 13);
+        assert_eq!(m.scan(sel as u8, (sel >> 8) as u8), 0x1FF);
+        m.joystick = joy::UP | joy::RIGHT | joy::B2;
+        assert_eq!(m.scan(sel as u8, (sel >> 8) as u8), 0x1FF & !0b101001);
+        // Not selected: no effect.
+        assert_eq!(m.scan(0xFF, 0xFF), 0x1FF);
+    }
+
+    #[test]
+    fn typer_shifts_before_key() {
+        let mut t = Typer::default();
+        assert!(t.push(":é").contains(&'é'));
+        let mut m = KeyMatrix::default();
+        let shift_row =
+            |m: &KeyMatrix| m.rows[keys::LSHIFT.row as usize] & (1 << keys::LSHIFT.col) == 0;
+        let key_row =
+            |m: &KeyMatrix| m.rows[keys::SEMICOLON.row as usize] & (1 << keys::SEMICOLON.col) == 0;
+        t.frame(&mut m);
+        assert!(shift_row(&m) && !key_row(&m));
+        t.frame(&mut m);
+        assert!(shift_row(&m) && key_row(&m));
+        while t.busy() {
+            t.frame(&mut m);
+        }
+        assert!(!shift_row(&m) && !key_row(&m));
+    }
+}

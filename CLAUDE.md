@@ -4,3 +4,4 @@
 - Regression check: `mindset --bios <boot.rom> --floppy-a dos.imd --headless --frames 1800` reaches the MS-DOS prompt; runs are deterministic, so the printed instruction count should only change when behaviour changes.
 - `cargo run --release -p mindset --example probe -- <boot.rom> [frames]` prints per-frame MCU/IRQ state for debugging hangs.
 - `cargo run --release -p mindset --example audio_probe -- <boot.rom> <secs> [dos.imd]` prints Sound MCU/DAC state; with a DOS disk it types `echo ^G` and measures the beep. `cargo test -p mindset --test sound` runs the RTL-ported sound tests (set `MINDSET_BOOT_ROM` if the ROM is not at `../Mindset_MiSTer/secret/boot.rom`).
+- Headless runs can type into the machine with `--type '<frame>:<text>'` (`\n` = Return); DOS reaches its prompt by frame ~1800. Use it with `--screenshot` to check behaviour end to end.

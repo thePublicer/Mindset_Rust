@@ -9,6 +9,8 @@ use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::{Config, Machine, Model, RomSet, Rtc};
 
+#[cfg(feature = "gamepad")]
+mod gamepad;
 #[cfg(feature = "audio")]
 mod sound;
 mod wav;
@@ -28,7 +30,15 @@ Machine:
   --stereo              Fit the Slot 0 stereo sound module
   --nvram <file>        Battery-backed System MCU NVRAM (32 bytes; created on exit)
   --cart1 <file>        Left cartridge ROM (0x80000, up to 64 KB)
+  --cart1-lo <file>     ... or split even (LO) / odd (HI) EPROMs, e.g. the
+  --cart1-hi <file>         Hard Disk BIOS cart (Mindset-HardDisk-Cart-LO/HI)
+  --cart1-nvram         Battery-backed RAM in Cart 1: 64 KB pure NVRAM if no ROM,
+                        else 4 KB hybrid NVRAM at 0x90000
+  --cart1-nvram-file <f> Load/save Cart 1 NVRAM (implies --cart1-nvram)
   --cart2 <file>        Right cartridge ROM (0xC0000, up to 32 KB)
+  --cart2-lo/-hi <file> Split EPROMs for Cart 2
+  --cart2-nvram         32 KB pure NVRAM, or 4 KB hybrid at 0xD0000
+  --cart2-nvram-file <f> Load/save Cart 2 NVRAM (implies --cart2-nvram)
   --floppy-a <img>      Drive A: raw .IMG/.DSK (160 KB-1.44 MB) or ImageDisk .IMD
   --floppy-b <img>      Drive B:
   --save-disks          Write modified raw floppy images back on exit
@@ -37,6 +47,8 @@ Run mode:
   --headless            No window
   --frames <n>          Stop after n frames (default: run until window closes; 300 headless)
   --screenshot <png>    Save the final frame as PNG
+  --type <frame>:<text> Type text from that frame on (\\n = Return, \\e = Esc,
+                        \\t = Tab); headless, repeatable
   --scale <n>           Window scale (default 1)
   --mute                No host audio output
   --wav <file>          Record the audio output to a 16-bit stereo WAV
@@ -48,20 +60,33 @@ Debug:
   --gcp-log             Log GCP blits
 ";
 
+#[derive(Default)]
+struct CartArgs {
+    rom: Option<PathBuf>,
+    lo: Option<PathBuf>,
+    hi: Option<PathBuf>,
+    nvram: bool,
+    nvram_file: Option<PathBuf>,
+}
+
+fn slot(opt: &str) -> usize {
+    usize::from(opt.starts_with("--cart2"))
+}
+
 struct Args {
     bios: Option<PathBuf>,
     rom_dir: Option<PathBuf>,
     model: Model,
     stereo: bool,
     nvram: Option<PathBuf>,
-    cart1: Option<PathBuf>,
-    cart2: Option<PathBuf>,
+    cart: [CartArgs; 2],
     floppy: [Option<PathBuf>; 2],
     save_disks: bool,
     headless: bool,
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
     scale: usize,
+    typing: Vec<(u64, String)>,
     mute: bool,
     wav: Option<PathBuf>,
     trace: bool,
@@ -77,14 +102,14 @@ fn parse_args() -> Result<Args, String> {
         model: Model::Auto,
         stereo: false,
         nvram: None,
-        cart1: None,
-        cart2: None,
+        cart: Default::default(),
         floppy: [None, None],
         save_disks: false,
         headless: false,
         frames: None,
         screenshot: None,
         scale: 1,
+        typing: Vec::new(),
         mute: false,
         wav: None,
         trace: false,
@@ -102,8 +127,15 @@ fn parse_args() -> Result<Args, String> {
             "--mindset2" => a.model = Model::Mindset2,
             "--stereo" => a.stereo = true,
             "--nvram" => a.nvram = Some(val("--nvram")?.into()),
-            "--cart1" => a.cart1 = Some(val("--cart1")?.into()),
-            "--cart2" => a.cart2 = Some(val("--cart2")?.into()),
+            "--cart1" | "--cart2" => a.cart[slot(&arg)].rom = Some(val(&arg)?.into()),
+            "--cart1-lo" | "--cart2-lo" => a.cart[slot(&arg)].lo = Some(val(&arg)?.into()),
+            "--cart1-hi" | "--cart2-hi" => a.cart[slot(&arg)].hi = Some(val(&arg)?.into()),
+            "--cart1-nvram" | "--cart2-nvram" => a.cart[slot(&arg)].nvram = true,
+            "--cart1-nvram-file" | "--cart2-nvram-file" => {
+                let c = &mut a.cart[slot(&arg)];
+                c.nvram = true;
+                c.nvram_file = Some(val(&arg)?.into());
+            }
             "--floppy-a" => a.floppy[0] = Some(val("--floppy-a")?.into()),
             "--floppy-b" => a.floppy[1] = Some(val("--floppy-b")?.into()),
             "--save-disks" => a.save_disks = true,
@@ -120,6 +152,16 @@ fn parse_args() -> Result<Args, String> {
                 a.scale = val("--scale")?
                     .parse()
                     .map_err(|e| format!("--scale: {e}"))?
+            }
+            "--type" => {
+                let v = val("--type")?;
+                let (f, t) = v.split_once(':').ok_or("--type needs <frame>:<text>")?;
+                let f = f.parse().map_err(|e| format!("--type frame: {e}"))?;
+                let t = t
+                    .replace("\\n", "\n")
+                    .replace("\\e", "\x1b")
+                    .replace("\\t", "\t");
+                a.typing.push((f, t));
             }
             "--mute" => a.mute = true,
             "--wav" => a.wav = Some(val("--wav")?.into()),
@@ -199,14 +241,41 @@ fn run() -> Result<(), String> {
             }
         }
     }
-    for (path, slot) in [(&args.cart1, 1), (&args.cart2, 2)] {
-        if let Some(p) = path {
-            let d = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            if slot == 1 {
-                m.board.cart1 = Some(d);
-            } else {
-                m.board.cart2 = Some(d);
+    let read = |p: &PathBuf| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    for (i, ca) in args.cart.iter().enumerate() {
+        let cart = &mut m.board.carts[i];
+        let rom = match (&ca.rom, &ca.lo, &ca.hi) {
+            (Some(p), None, None) => Some(read(p)?),
+            (None, Some(lo), Some(hi)) => Some(mindset::cart::interleave(&read(lo)?, &read(hi)?)),
+            (None, None, None) => None,
+            _ => {
+                return Err(format!(
+                    "cart{}: give either a ROM or both -lo and -hi",
+                    i + 1
+                ))
             }
+        };
+        if let Some(r) = rom {
+            cart.load_rom(&r)
+                .map_err(|e| format!("cart{}: {e}", i + 1))?;
+        }
+        cart.nvram_en = ca.nvram;
+        if let Some(p) = &ca.nvram_file {
+            if let Ok(d) = std::fs::read(p) {
+                cart.load_nvram(&d);
+            }
+        }
+        if cart.rom_loaded || cart.nvram_en {
+            eprintln!(
+                "Cart {}: {}{}",
+                i + 1,
+                if cart.rom_loaded { "ROM" } else { "" },
+                match (cart.nvram_en, cart.rom_loaded) {
+                    (false, _) => String::new(),
+                    (true, false) => format!("{} KB NVRAM", cart.size() / 1024),
+                    (true, true) => " + 4 KB NVRAM".into(),
+                }
+            );
         }
     }
     for (i, p) in args.floppy.iter().enumerate() {
@@ -267,10 +336,18 @@ fn run() -> Result<(), String> {
     let start = Instant::now();
     if args.headless {
         let frames = args.frames.unwrap_or(300);
+        let mut typer = mindset::keyboard::Typer::default();
         for f in 0..frames {
             if args.trace_from == Some(f) {
                 m.trace = true;
             }
+            for (_, t) in args.typing.iter().filter(|(at, _)| *at == f) {
+                let bad = typer.push(t);
+                if !bad.is_empty() {
+                    eprintln!("--type: no key for {bad:?}");
+                }
+            }
+            typer.frame(&mut m.board.keys);
             m.run_frame();
             let s = m.board.audio.take_samples();
             if let Some(w) = &mut wav {
@@ -325,6 +402,11 @@ fn run() -> Result<(), String> {
                     eprintln!("wrote {}", p.display());
                 }
             }
+        }
+    }
+    for (i, ca) in args.cart.iter().enumerate() {
+        if let (Some(p), Some(nv)) = (&ca.nvram_file, m.board.carts[i].nvram()) {
+            std::fs::write(p, nv).map_err(|e| format!("{}: {e}", p.display()))?;
         }
     }
     if let Some(p) = &args.nvram {

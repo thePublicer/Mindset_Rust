@@ -7,6 +7,7 @@ use i186::bus::{Bus, ByteSel, HI, LO};
 use mcs48::{Mcs48, Pins, CLOCKS_PER_CYCLE};
 
 use crate::audio::Audio;
+use crate::cart::Cart;
 use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
 use crate::iotrap::IoTrap;
@@ -45,8 +46,8 @@ pub struct Board {
     pub ram: Vec<u8>,
     pub vram: Vec<u8>,
     pub bios: Vec<u8>,
-    pub cart1: Option<Vec<u8>>,
-    pub cart2: Option<Vec<u8>>,
+    /// Front cartridge slots 1 (left, 0x80000) and 2 (right, 0xC0000).
+    pub carts: [Cart; 2],
 
     pub vdp: Vdp,
     pub gcp: Gcp,
@@ -103,8 +104,7 @@ impl Board {
             ram: vec![0; 512 * 1024],
             vram: vec![0; 128 * 1024],
             bios: vec![0xFF; 64 * 1024],
-            cart1: None,
-            cart2: None,
+            carts: [Cart::new(0x10000), Cart::new(0x8000)],
             vdp: Vdp::new(),
             gcp: Gcp::default(),
             iotrap: IoTrap::new(),
@@ -299,18 +299,15 @@ impl Board {
         if (self.ram_512k && a < 0x80000) || (!self.ram_512k && a < 0x40000) {
             return w(&self.ram, a as usize);
         }
-        match top {
-            0x8 => {
-                if let Some(c) = &self.cart1 {
-                    return w(c, (a & 0xFFFF) as usize % c.len().max(2));
-                }
-            }
-            0xC => {
-                if let Some(c) = &self.cart2 {
-                    return w(c, (a & 0x7FFF) as usize % c.len().max(2));
-                }
-            }
-            _ => {}
+        let cart = match top {
+            0x8 => self.carts[0].read(a, false),
+            0x9 => self.carts[0].read(a, true),
+            0xC => self.carts[1].read(a, false),
+            0xD => self.carts[1].read(a, true),
+            _ => None,
+        };
+        if let Some(v) = cart {
+            return v;
         }
         if self.is_vram(a) {
             return w(&self.vram, (a & 0x1FFFF) as usize);
@@ -348,6 +345,15 @@ impl Board {
             put(&mut self.ram, a as usize);
         } else if self.is_vram(a) {
             put(&mut self.vram, (a & 0x1FFFF) as usize);
+        } else {
+            let (lo, hi) = (sel & LO != 0, sel & HI != 0);
+            match a >> 16 {
+                0x8 => self.carts[0].write(a, false, lo, hi, d),
+                0x9 => self.carts[0].write(a, true, lo, hi, d),
+                0xC => self.carts[1].write(a, false, lo, hi, d),
+                0xD => self.carts[1].write(a, true, lo, hi, d),
+                _ => {}
+            }
         }
     }
 

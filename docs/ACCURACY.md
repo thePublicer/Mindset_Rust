@@ -49,6 +49,8 @@ the FPGA core's reconstruction, not a measured response.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
-6. RS-232, SASI hard disk and cartridge NVRAM are not implemented.
+6. RS-232 and the SASI hard disk are not implemented.
 7. Audio has only been checked against the RTL tests and the DOS beep; there is no recording
    of real hardware to compare against.
+8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
+   driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
