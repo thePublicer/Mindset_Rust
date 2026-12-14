@@ -39,7 +39,8 @@ the FPGA core's reconstruction, not a measured response.
   model (6-byte prefetch queue, 4-clock word fetches into idle bus clocks, EU stalls for
   missing code bytes, queue flush on jumps) instead of the core's 5/10/4-clock pacing budget.
   Vyper's loop-timed music matches a real-hardware recording to ~1.5% (FPGA core: 13% fast).
-- Floppy data bytes are paced at the 250 kbit/s MFM rate (32 us/byte).
+- Floppy data bytes are paced at the 250 kbit/s MFM rate (32 us/byte), and the disk rotates
+  (see "Floppy rotation").
 
 ## Known gaps (most important first)
 
@@ -47,8 +48,9 @@ the FPGA core's reconstruction, not a measured response.
    operation) is fitted to one real-hardware video, not documented: see "GCP speed from The 8-Bit
    Guy's video". MAME runs blits instantly, the FPGA at ~1 clock per operation.
 2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
-   odd-address fetches still deliver 2 bytes, and no wait states are applied.
-3. The FDC has no rotational latency or head-settle time.
+   and odd-address fetches still deliver 2 bytes.
+3. The FDC has no seek step or head-settle time, and the disk turns whether or not the motor is
+   on (no spin-up).
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
@@ -306,6 +308,36 @@ DOS boot +3.4% instructions (14,045,250), SAMPLE2 +1.3%, SATURN +1.9%, both draw
 AT.BAS 80 collision checks in 12,000 frames; Vyper's title-music tempo against the real-hardware
 recording moved from 0.985x to 1.000x. The display's own refresh of the 32 KB system RAM costs
 nothing extra beyond its fetches (already modelled).
+
+## Floppy rotation
+
+The FDC model used to start a sector's data 32 us after the command. Now the disk turns at
+300 RPM: 6,250 MFM byte times (200 ms) per revolution, its angle taken from the emulated time.
+Sectors sit on the track in the IBM MFM layout: 146 bytes from the index pulse to the first ID
+field (gap 4a, sync, index mark, gap 1), then one sector every 654 bytes (ID field 22, gap 2 22,
+data sync and mark 16, 512 data bytes, CRC 2, gap 3 80, the PC's GPL), packed closer on tracks
+with more sectors than fit (Vyper's 11-sector track 0). Sectors are in numerical order, since
+images do not record the interleave; GW-BASIC's key sector (R=90h on track 40) is the only one
+on its track. So:
+
+- READ/WRITE DATA wait for the sector's ID field to come round, then its data (up to 200 ms; 100
+  ms on average). Multi-sector transfers continue with the next sector one pitch later, without
+  losing a turn; a sector that arrives too late for its data waits a whole turn (the real 765
+  would report an overrun instead).
+- A sector that is not on the track (No Data / wrong cylinder) takes until the second index
+  pulse, as on the 765 (200-400 ms), instead of 50 us. With no disk the result still comes at
+  once (the drive's READY handling is not modelled).
+- READ ID returns the first ID field to pass the head (it returned R=1 every time).
+- FORMAT TRACK starts at the index pulse, asks for each sector's C, H, R, N one pitch apart and
+  ends at the next index pulse: one revolution a track.
+
+Not modelled: seek step rate and head-settle time (SPECIFY), motor spin-up (the disk always
+turns), index pulses as a signal (the Mindset's 765 does not expose them). The FPGA core and MAME
+do not model rotation. Effect: the DOS boot 14,002,409 -> 13,866,128 instructions (the CPU waits
+for sectors in the BIOS's polling loops); Vyper loads and its title-music tempo stays at 0.9975x,
+while the match with the real-hardware recording improves (correlation 0.64 -> 0.79); copy-
+protected Odesta Chess and GW-BASIC (AT.BAS, SATURN.BAS) still run; DOS 2.11 FORMAT formats a
+360 KB disk that mtools reads.
 
 ## Vyper audio comparison
 

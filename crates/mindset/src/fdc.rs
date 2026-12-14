@@ -11,7 +11,11 @@
 //!
 //! Differences from the RTL, chosen for accuracy: data bytes are paced at
 //! the 250 kbit/s MFM rate (32 us/byte) instead of as fast as the bus
-//! allows. Rotational latency and head-settle time are not modelled yet.
+//! allows, and the disk rotates (300 RPM: 6,250 byte times per turn, IBM
+//! MFM track layout), so a command waits for its sector to come round, a
+//! missing sector takes two index pulses, Read ID returns the sector under
+//! the head and Format runs from index to index. Seek step and head-settle
+//! times are not modelled yet.
 
 use crate::timing::TU_PER_SEC;
 
@@ -21,6 +25,20 @@ const SEEK_DELAY: u64 = 100 * US;
 const ID_DELAY: u64 = 50 * US;
 /// One MFM byte at 250 kbit/s.
 const BYTE_TIME: u64 = 32 * US;
+/// Byte times per revolution at 300 RPM (200 ms).
+const TRACK_BYTES: u64 = 6250;
+const REV_TIME: u64 = TRACK_BYTES * BYTE_TIME;
+/// IBM MFM layout: index gap (gap 4a 80 + sync 12 + IAM 4 + gap 1 50)
+/// before the first ID field.
+const INDEX_GAP: u64 = 146;
+/// ID field (sync 12 + IDAM 4 + CHRN 4 + CRC 2).
+const ID_FIELD: u64 = 22;
+/// From the start of an ID field to the first data byte: ID field, gap 2
+/// (22) and the data field's sync + address mark (16).
+const ID_TO_DATA: u64 = ID_FIELD + 22 + 16;
+/// Sector pitch of a standard 512-byte format: ID to data 60, data 512,
+/// CRC 2, gap 3 80 (the PC's GPL 50h).
+const SECTOR_PITCH: u64 = ID_TO_DATA + 512 + 2 + 80;
 
 /// A mounted disk image, flattened to 512-byte sectors.
 #[derive(Clone)]
@@ -574,11 +592,66 @@ impl Fdc {
 
     /// Result after the ID-search delay (INT on completion).
     fn result_delayed(&mut self, bytes: [u8; 7]) {
+        self.result_at(bytes, self.now + ID_DELAY);
+    }
+
+    /// Result (INT) at time `at`.
+    fn result_at(&mut self, bytes: [u8; 7], at: u64) {
         self.res = bytes;
         self.res_n = 7;
         self.res_i = 0;
         self.st = St::IdWait;
-        self.id_at = Some(self.now + ID_DELAY);
+        self.id_at = Some(at.max(self.now));
+    }
+
+    /// The first time at or after `t` that the head is `ofs` byte times
+    /// past the index pulse. The disk turns continuously.
+    fn time_at(t: u64, ofs: u64) -> u64 {
+        let target = (ofs * BYTE_TIME) % REV_TIME;
+        t + (target + REV_TIME - t % REV_TIME) % REV_TIME
+    }
+
+    /// Sector pitch for a track of `n` sectors (standard gaps, shrunk to
+    /// fit when there are more sectors than a standard track holds).
+    fn pitch(n: u8) -> u64 {
+        SECTOR_PITCH.min((TRACK_BYTES - INDEX_GAP) / n.max(1) as u64)
+    }
+
+    /// Sectors on track (c, h) of drive `us` and the physical slot of
+    /// sector `r` (sectors are laid out in order, no interleave: images
+    /// do not record one).
+    fn layout(&self, us: u8, c: u8, h: u8) -> u8 {
+        match self.disk(us) {
+            Some(d) if d.trk40_key && c == 40 => 1,
+            Some(d) if d.trk0_spt10 && c == 0 && h == 0 => 11,
+            Some(d) => d.spt,
+            None => 9,
+        }
+    }
+
+    fn slot(&self, us: u8, c: u8, r: u8) -> u8 {
+        let n = self.layout(us, c, 0);
+        match self.disk(us) {
+            Some(d) if d.trk40_key && c == 40 => 0,
+            Some(d) if d.trk0_spt10 && c == 0 && r == 12 => 10,
+            _ => (r & 0x7F).wrapping_sub(1) % n.max(1),
+        }
+    }
+
+    /// Byte offset from the index pulse of sector `r`'s ID field.
+    fn id_offset(&self, us: u8, c: u8, h: u8, r: u8) -> u64 {
+        INDEX_GAP + self.slot(us, c, r) as u64 * Self::pitch(self.layout(us, c, h))
+    }
+
+    /// When sector `r`'s first data byte is available, searching from now.
+    fn data_ready_at(&self, us: u8, c: u8, h: u8, r: u8) -> u64 {
+        Self::time_at(self.now, self.id_offset(us, c, h, r)) + (ID_TO_DATA + 1) * BYTE_TIME
+    }
+
+    /// A sector that is not on the track: the 765 gives up at the second
+    /// index pulse.
+    fn not_found_at(&self) -> u64 {
+        Self::time_at(self.now + 1, 0) + REV_TIME
     }
 
     fn result_now_int(&mut self, bytes: [u8; 7]) {
@@ -651,12 +724,33 @@ impl Fdc {
                     }
                     None => (false, false),
                 };
-                let (st0, st1) = if ok {
-                    (hd << 2 | us, 0)
+                if !ok {
+                    let at = if self.disk(us).is_some() {
+                        self.not_found_at()
+                    } else {
+                        self.now + ID_DELAY
+                    };
+                    self.result_at([st0_err, 0x05, 0, pcn, hd, 1, 2], at);
                 } else {
-                    (st0_err, 0x05)
-                };
-                self.result_delayed([st0, st1, 0, pcn, hd, if key { 0x90 } else { 1 }, 2]);
+                    // The next ID field to pass the head.
+                    let n = self.layout(us, pcn, hd);
+                    let pitch = Self::pitch(n);
+                    let (at, slot) = (0..n)
+                        .map(|s| (Self::time_at(self.now, INDEX_GAP + s as u64 * pitch), s))
+                        .min()
+                        .unwrap_or((self.now, 0));
+                    let r = if key {
+                        0x90
+                    } else if slot == 10 {
+                        12
+                    } else {
+                        slot + 1
+                    };
+                    self.result_at(
+                        [hd << 2 | us, 0, 0, pcn, hd, r, 2],
+                        at + ID_FIELD * BYTE_TIME,
+                    );
+                }
             }
             0x06 | 0x0C | 0x05 | 0x09 => {
                 let write = matches!(self.op, 0x05 | 0x09);
@@ -682,7 +776,8 @@ impl Fdc {
                     None => self.result_delayed(fail(0x05, 0)),
                     Some(d) if write && d.write_protect => self.result_delayed(fail(0x02, 0)),
                     Some(d) if a[1] != pcn || !d.sec_valid(a[1], a[2], a[3]) => {
-                        self.result_delayed(fail(0x04, if a[1] != pcn { 0x10 } else { 0 }))
+                        let at = self.not_found_at();
+                        self.result_at(fail(0x04, if a[1] != pcn { 0x10 } else { 0 }), at)
                     }
                     Some(_) => {
                         if write {
@@ -691,7 +786,7 @@ impl Fdc {
                             self.load_sector();
                             self.st = St::RdXfer;
                         }
-                        self.byte_ready_at = self.now + BYTE_TIME;
+                        self.byte_ready_at = self.data_ready_at(us, pcn, a[2], a[3]);
                     }
                 }
             }
@@ -725,8 +820,10 @@ impl Fdc {
                 } else if a[2] == 0 {
                     self.result_delayed([hd << 2 | us, 0, 0, pcn, hd, 1, a[1]]);
                 } else {
+                    // Formatting starts at the index pulse; the 765 asks
+                    // for each sector's C, H, R, N before its ID field.
                     self.st = St::FmtId;
-                    self.byte_ready_at = self.now;
+                    self.byte_ready_at = Self::time_at(self.now, INDEX_GAP);
                 }
             }
             _ => self.result(&[0x80]),
@@ -786,23 +883,28 @@ impl Fdc {
             let st1 = if eot_no_tc { 0x80 } else { 0 };
             self.result_now_int([st0, st1, 0, c, h, r, self.cur_n]);
         } else if !self.disk(self.cur_us).is_some_and(|d| d.sec_valid(c, h, r)) {
-            self.result_delayed([0x40 | base, 0x04, 0, c, h, r, self.cur_n]);
-        } else if self.st == St::RdXfer {
-            self.load_sector();
+            let at = self.not_found_at();
+            self.result_at([0x40 | base, 0x04, 0, c, h, r, self.cur_n], at);
         } else {
-            self.byte_i = 0;
+            if self.st == St::RdXfer {
+                self.load_sector();
+            } else {
+                self.byte_i = 0;
+            }
+            // The next sector's data comes round after its ID field.
+            self.byte_ready_at = self.data_ready_at(self.cur_us, c, h, r);
         }
     }
 
     fn read_byte(&mut self, tc_pulse: bool) -> u8 {
         let v = self.buf[self.byte_i & 511];
         let hit_tc = self.tc_latched || tc_pulse;
+        self.byte_ready_at = self.now + BYTE_TIME;
         if hit_tc || self.byte_i + 1 >= self.sec_len {
             self.sector_done(hit_tc);
         } else {
             self.byte_i += 1;
         }
-        self.byte_ready_at = self.now + BYTE_TIME;
         self.update_drq();
         v
     }
@@ -813,6 +915,7 @@ impl Fdc {
         if hit_tc {
             self.tc_latched = true;
         }
+        self.byte_ready_at = self.now + BYTE_TIME;
         if hit_tc || self.byte_i + 1 >= self.sec_len {
             for b in &mut self.buf[self.byte_i + 1..] {
                 *b = 0;
@@ -823,7 +926,6 @@ impl Fdc {
         } else {
             self.byte_i += 1;
         }
-        self.byte_ready_at = self.now + BYTE_TIME;
         self.update_drq();
     }
 
@@ -837,20 +939,27 @@ impl Fdc {
             2 => self.cur_r = v,
             _ => self.cur_n = v,
         }
+        self.byte_ready_at = self.now + BYTE_TIME;
         if self.fmt_pos == 3 {
             self.fmt_pos = 0;
             self.buf = [self.fmt_fill; 512];
             self.store_sector();
             if self.tc_latched || self.fmt_idx + 1 >= self.fmt_sc {
+                // The 765 writes gap 4b to the next index pulse.
                 let base = self.cur_hd << 2 | self.cur_us;
-                self.result_now_int([base, 0, 0, self.cur_c, self.cur_h, self.cur_r, self.cur_n]);
+                let at = Self::time_at(self.now + 1, 0);
+                self.result_at(
+                    [base, 0, 0, self.cur_c, self.cur_h, self.cur_r, self.cur_n],
+                    at,
+                );
             } else {
                 self.fmt_idx += 1;
+                // The next sector's ID bytes, one pitch after this one's.
+                self.byte_ready_at = self.now + (Self::pitch(self.fmt_sc) - 3) * BYTE_TIME;
             }
         } else {
             self.fmt_pos += 1;
         }
-        self.byte_ready_at = self.now + BYTE_TIME;
         self.update_drq();
     }
 }
@@ -881,6 +990,9 @@ mod tests {
             f.fifo_write(b, t);
         }
         let mut got = Vec::new();
+        // Sector 3's data comes round after the index gap and two sectors.
+        t = f.byte_ready_at - BYTE_TIME;
+        assert_eq!(t, (INDEX_GAP + 2 * SECTOR_PITCH + ID_TO_DATA) * BYTE_TIME);
         for _ in 0..512 {
             t += BYTE_TIME;
             f.run_until(t);
@@ -890,6 +1002,72 @@ mod tests {
         assert!(got.iter().all(|&b| b == 11));
         // No TC in non-DMA mode: continues with R=4; stop after one more byte via EOT? read on.
         assert_eq!(f.st, St::RdXfer);
+    }
+
+    /// Start READ DATA (non-DMA) of C=0 H=0 R=`r` at time `t`.
+    fn start_read(f: &mut Fdc, t: u64, r: u8) {
+        for b in [0x03, 0xDF, 0x03] {
+            f.fifo_write(b, t);
+        }
+        for b in [0x46, 0x00, 0x00, 0x00, r, 0x02, 0x09, 0x2A, 0xFF] {
+            f.fifo_write(b, t);
+        }
+    }
+
+    #[test]
+    fn rotation_latency() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        // Just past sector 1's ID field: almost a whole turn to wait.
+        let t = REV_TIME * 3 + (INDEX_GAP + 1) * BYTE_TIME;
+        start_read(&mut f, t, 1);
+        let wait = f.byte_ready_at - t;
+        assert_eq!(wait, REV_TIME + (ID_TO_DATA) * BYTE_TIME);
+        assert!(f.msr() & 0x80 == 0, "no RQM while the sector comes round");
+    }
+
+    #[test]
+    fn consecutive_sectors_follow_without_a_lost_turn() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        start_read(&mut f, 0, 1);
+        let mut t = f.byte_ready_at;
+        for _ in 0..512 {
+            f.run_until(t);
+            f.fifo_read(t);
+            t += BYTE_TIME;
+        }
+        // Sector 2: CRC, gap 3 and its ID field pass first.
+        let gap = f.byte_ready_at - (t - BYTE_TIME);
+        assert_eq!(gap, (SECTOR_PITCH - 512 + 1) * BYTE_TIME);
+        assert_eq!(f.cur_r, 2);
+    }
+
+    #[test]
+    fn missing_sector_takes_two_index_pulses() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        start_read(&mut f, 100 * BYTE_TIME, 20);
+        assert_eq!(f.st, St::IdWait);
+        f.run_until(REV_TIME + 10);
+        assert_eq!(f.st, St::IdWait, "first index pulse");
+        f.run_until(2 * REV_TIME);
+        assert_eq!(f.st, St::Result);
+        assert_eq!(f.res[1], 0x04, "No Data");
+    }
+
+    #[test]
+    fn read_id_returns_the_sector_under_the_head() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        // Between sector 4's and sector 5's ID fields.
+        let t = (INDEX_GAP + 3 * SECTOR_PITCH + 30) * BYTE_TIME;
+        for b in [0x4A, 0x00] {
+            f.fifo_write(b, t);
+        }
+        f.run_until(t + REV_TIME);
+        assert_eq!(f.st, St::Result);
+        assert_eq!(f.res[5], 5);
     }
 
     #[test]

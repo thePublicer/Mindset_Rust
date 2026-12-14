@@ -16,7 +16,7 @@ follows MAME's `mindset.cpp`.
 | VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster |
 | GCP blitter | Working | Pattern fill, fast copy, bit-shifted ROP blit, masks, transparency |
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
-| Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
+| Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, 300 RPM rotation (sector latency, index-to-index search and format), Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
 | Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; click the window to capture the pointer (Ctrl+Shift+G releases; macOS, Windows and Linux/X11); capture and release play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
