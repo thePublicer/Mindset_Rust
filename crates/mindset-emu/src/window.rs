@@ -111,14 +111,11 @@ struct HostMouse {
 }
 
 impl HostMouse {
-    fn poll(&mut self, win: &mut Window, m: &mut Machine) {
+    fn poll(&mut self, win: &Window, m: &mut Machine) {
         let keys = &mut m.board.keys;
-        let pos = if win.is_active() {
-            win.get_mouse_pos(MouseMode::Discard)
-        } else {
-            None
-        };
-        let Some((x, y)) = pos else {
+        // Not gated on `win.is_active()`: minifb 0.27 inverts it on macOS
+        // (`mfb_is_active(..) == 0`), so it reads false while focused.
+        let Some((x, y)) = win.get_mouse_pos(MouseMode::Discard) else {
             self.last = None;
             self.acc = (0.0, 0.0);
             keys.mouse_left = false;
@@ -200,7 +197,7 @@ pub fn run(
             }
         }
         held = now_held;
-        mouse.poll(&mut win, m);
+        mouse.poll(&win, m);
         #[cfg(feature = "gamepad")]
         if let Some(p) = &mut pads {
             let j = p.poll();
