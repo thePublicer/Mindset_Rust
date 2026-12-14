@@ -35,16 +35,18 @@ the FPGA core's reconstruction, not a measured response.
 
 ## Where this is more precise than the FPGA core
 
-- CPU instruction timing uses the 80186 data-sheet clock counts instead of the core's
-  5/10/4-clock pacing budget.
+- CPU instruction timing uses the 80186 data-sheet clock counts plus a bus interface unit
+  model (6-byte prefetch queue, 4-clock word fetches into idle bus clocks, EU stalls for
+  missing code bytes, queue flush on jumps) instead of the core's 5/10/4-clock pacing budget.
+  Vyper's loop-timed music matches a real-hardware recording to ~1.5% (FPGA core: 13% fast).
 - Floppy data bytes are paced at the 250 kbit/s MFM rate (32 us/byte).
 
 ## Known gaps (most important first)
 
 1. GCP blit duration is a guess (`GCP_CLOCKS_PER_OP` in `board.rs`): MAME runs it instantly,
    real timing is undocumented.
-2. The CPU has no prefetch-queue model: data-sheet counts assume a full queue, and wait states
-   are not applied.
+2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
+   odd-address fetches still deliver 2 bytes, and no wait states are applied.
 3. The FDC has no rotational latency or head-settle time.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
@@ -53,11 +55,9 @@ the FPGA core's reconstruction, not a measured response.
    status changes are sampled on register accesses and baud ticks rather than every clock,
    and the TCP bridge exchanges bytes once per frame. SASI commands complete instantly, with no seek, rotation or
    controller overhead (the FPGA core does the same).
-7. CPU speed: Vyper's title music is timed by CPU loops. Against `vyper-good-2.wav` (an
-   analog capture, apparently of real hardware) the pitches match to 0.3%, but the tempo is
-   ~7% fast here and ~13% fast in the FPGA core (note lengths 0.57 / 0.53 s vs 0.60 s).
-   Data-sheet clock counts ignore prefetch-queue stalls and other bus overhead, so real
-   80186 code runs slower; a bus/prefetch model would close the gap. See "Vyper audio" below.
+7. CPU speed is checked against one recording only: Vyper's loop-timed title music against
+   `vyper-good-2.wav` (an analog capture, apparently of real hardware) is now within ~1.5%
+   (see "Vyper audio" below). More reference recordings or cycle counts would pin it down.
 8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
    driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
 
@@ -69,11 +69,12 @@ Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper
 | | Reference | This emulator | FPGA sim |
 |---|---|---|---|
 | Pitch (low voice) | 243.1 / 306.5 / 324.4 Hz | 242.8 / 305.9 / 323.8 Hz | 242.8 / 305.9 / 323.7 Hz |
-| Long note | 0.60 s | 0.57 s | 0.53 s |
-| Tempo vs reference | 1.00 | 1.07x | 1.13x |
+| Long note | 0.60 s | 0.57 s (0.61 s with prefetch model) | 0.53 s |
+| Tempo vs reference | 1.00 | 1.07x (0.985x with prefetch model) | 1.13x |
 | RMS | 3334 (capture gain) | 6581 | 6607 |
 
 Slowing the emulated CPU by 7% makes the tempo match, while the GCP blit cost has no effect,
-so the tempo depends on instruction timing. The spectrum matches the FPGA sim within ~1 dB up to
+so the tempo depends on instruction timing. The prefetch-queue model (no tuning constants: the
+80186's 6-byte queue and 4-clock bus cycle) brings it to within ~1.5%. The spectrum matches the FPGA sim within ~1 dB up to
 16 kHz. The reference is darker above 1 kHz and its channels differ by 2.7% in gain, so it went
 through an analog path (the board's real output stage and the capture) that neither core models.

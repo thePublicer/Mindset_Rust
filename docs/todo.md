@@ -22,9 +22,9 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 
 ## Hardware still missing
 
-- [ ] **80186 bus/prefetch timing**: Vyper's loop-timed music runs ~7% fast against a real
-      recording (see ACCURACY.md, "Vyper audio"). Model prefetch-queue stalls and bus cycles,
-      then re-check the tempo and the 14,698,613 DOS boot count.
+- [ ] **Finer 80186 bus timing**: the prefetch model puts Vyper's music within ~1.5% of a real
+      recording; still missing are prefetch cycles delaying EU bus cycles and odd-address
+      fetches. Needs more real-hardware references to check against.
 
 - [ ] **SASI timing**: commands complete instantly (as in the FPGA core); a real Xebec has
       seek/rotation delays and the cart's ~24 s cold-boot drive scan.

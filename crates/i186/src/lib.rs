@@ -3,9 +3,10 @@
 //! 2 DMA channels, chip-select registers), packaged as one chip, [`I186`].
 //!
 //! Timing follows the Intel 80186 data sheet instruction-timing table
-//! (clocks assume a full prefetch queue and zero wait states, as the
-//! data sheet does). Word transfers to odd addresses cost an extra bus
-//! cycle (+4 clocks), as on the real chip.
+//! (which assumes a full prefetch queue and zero wait states), plus a
+//! model of the bus interface unit's 6-byte prefetch queue that adds the
+//! clocks the execution unit waits for code bytes. Word transfers to odd
+//! addresses cost an extra bus cycle (+4 clocks), as on the real chip.
 
 pub mod bus;
 pub mod cpu;

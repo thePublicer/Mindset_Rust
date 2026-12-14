@@ -9,7 +9,7 @@ follows MAME's `mindset.cpp`.
 
 | Subsystem | State | Notes |
 |---|---|---|
-| 80186 CPU | Working | Full 8086 + 80186 ISA, INT 6/7 traps, data-sheet clock counts, odd-address word penalty, interruptible REP |
+| 80186 CPU | Working | Full 8086 + 80186 ISA, INT 6/7 traps, data-sheet clock counts + prefetch-queue model, odd-address word penalty, interruptible REP |
 | 80186 PCB | Working | Interrupt controller (edge/level, SFNM), 3 timers @ CLKOUT/4, 2 DMA channels, RELREG |
 | Memory map | Working | 256/512 KB RAM, 32/128 KB VRAM, 32/64 KB BIOS |
 | Cartridges | Working | ROM (flat or split LO/HI EPROMs), pure and 4 KB hybrid NVRAM with save files; Hard Disk BIOS v1.02 cart installs; DOS NV-RAMDISK on Cart 2 formats and keeps files |

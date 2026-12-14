@@ -48,10 +48,15 @@ struct Sys<'a, B: Bus> {
     pcb: &'a mut Pcb,
     /// Extra clocks (odd-address word penalties, wait states).
     extra: u32,
+    /// Execution-unit bus cycles (data memory and I/O, not prefetch).
+    cycles: u32,
+    /// Instruction bytes taken from the prefetch queue.
+    fetched: u32,
 }
 
 impl<B: Bus> Sys<'_, B> {
     fn rd8(&mut self, addr: u32) -> u8 {
+        self.cycles += 1;
         let addr = addr & 0xFFFFF;
         if let Some(r) = self.pcb.decode_mem(addr) {
             let w = self.pcb.read(r);
@@ -70,6 +75,7 @@ impl<B: Bus> Sys<'_, B> {
     }
 
     fn wr8(&mut self, addr: u32, v: u8) {
+        self.cycles += 1;
         let addr = addr & 0xFFFFF;
         let d = (v as u16) << 8 | v as u16;
         if let Some(r) = self.pcb.decode_mem(addr) {
@@ -94,6 +100,7 @@ impl<B: Bus> Sys<'_, B> {
             let hi = self.rd8(lin(seg, off.wrapping_add(1))) as u16;
             return lo | (hi << 8);
         }
+        self.cycles += 1;
         if let Some(r) = self.pcb.decode_mem(a) {
             return self.pcb.read(r);
         }
@@ -109,6 +116,7 @@ impl<B: Bus> Sys<'_, B> {
             self.wr8(lin(seg, off.wrapping_add(1)), (v >> 8) as u8);
             return;
         }
+        self.cycles += 1;
         if let Some(r) = self.pcb.decode_mem(a) {
             self.pcb.write(r, WORD, v);
             return;
@@ -118,6 +126,7 @@ impl<B: Bus> Sys<'_, B> {
     }
 
     fn in8(&mut self, port: u16) -> u8 {
+        self.cycles += 1;
         if let Some(r) = self.pcb.decode_io(port) {
             let w = self.pcb.read(r);
             return if port & 1 != 0 {
@@ -140,6 +149,7 @@ impl<B: Bus> Sys<'_, B> {
             let hi = self.in8(port.wrapping_add(1)) as u16;
             return lo | (hi << 8);
         }
+        self.cycles += 1;
         if let Some(r) = self.pcb.decode_io(port) {
             return self.pcb.read(r);
         }
@@ -147,6 +157,7 @@ impl<B: Bus> Sys<'_, B> {
     }
 
     fn out8(&mut self, port: u16, v: u8) {
+        self.cycles += 1;
         let d = (v as u16) << 8 | v as u16;
         let sel = if port & 1 != 0 { HI } else { LO };
         if let Some(r) = self.pcb.decode_io(port) {
@@ -163,6 +174,7 @@ impl<B: Bus> Sys<'_, B> {
             self.out8(port.wrapping_add(1), (v >> 8) as u8);
             return;
         }
+        self.cycles += 1;
         if let Some(r) = self.pcb.decode_io(port) {
             self.pcb.write(r, WORD, v);
             return;
@@ -220,6 +232,13 @@ pub struct Cpu {
     start_ip: u16,
     /// Count of executed instructions (statistics / tracing).
     pub instructions: u64,
+    /// Model the bus interface unit's prefetch queue (see [`Cpu::biu`]);
+    /// off = pure data-sheet clocks.
+    pub prefetch_model: bool,
+    /// Bytes in the 6-byte prefetch queue.
+    queue: u32,
+    /// Clocks already spent on a prefetch bus cycle in progress.
+    partial: u32,
 }
 
 impl Default for Cpu {
@@ -244,6 +263,9 @@ impl Cpu {
             rep_active: false,
             start_ip: 0,
             instructions: 0,
+            prefetch_model: true,
+            queue: 0,
+            partial: 0,
         };
         c.reset();
         c
@@ -257,6 +279,8 @@ impl Cpu {
         self.halted = false;
         self.inhibit = false;
         self.rep_active = false;
+        self.queue = 0;
+        self.partial = 0;
     }
 
     /// Physical address of the next instruction.
@@ -328,7 +352,11 @@ impl Cpu {
     // ------------------------------------------------------------------
 
     fn fetch8<B: Bus>(&mut self, s: &mut Sys<B>) -> u8 {
+        // Code comes from the prefetch queue, not an EU bus cycle.
+        let c = s.cycles;
         let v = s.rd8(lin(self.sregs[CS], self.ip));
+        s.cycles = c;
+        s.fetched += 1;
         self.ip = self.ip.wrapping_add(1);
         v
     }
@@ -651,25 +679,38 @@ impl Cpu {
     /// Execute one instruction (or one REP iteration), or take a
     /// pending interrupt. Returns CPU clocks.
     pub fn step<B: Bus>(&mut self, bus: &mut B, pcb: &mut Pcb) -> u32 {
-        let mut s = Sys { bus, pcb, extra: 0 };
+        let mut s = Sys {
+            bus,
+            pcb,
+            extra: 0,
+            cycles: 0,
+            fetched: 0,
+        };
         if !self.inhibit && self.f(IF) {
             if let Some(vec) = s.pcb.ack() {
                 self.halted = false;
                 self.rep_active = false;
                 self.interrupt(&mut s, vec);
-                return IRQ_CLOCKS + s.extra;
+                let c = IRQ_CLOCKS + s.extra;
+                self.flush();
+                return c;
             }
         }
         self.inhibit = false;
         if self.halted {
+            self.biu(0, 4, 0);
             return 4;
         }
         let trap = self.f(TF);
+        let cont = self.rep_active;
+        let (ip0, cs0) = (self.ip, self.sregs[CS]);
+        let mut flushed = false;
         let mut c = match self.exec(&mut s) {
             Ok(c) => c,
             Err(Fault::Int(v)) => {
                 self.rep_active = false;
                 self.interrupt(&mut s, v);
+                flushed = true;
                 50
             }
         };
@@ -677,8 +718,72 @@ impl Cpu {
         if trap && !self.rep_active {
             self.interrupt(&mut s, 1);
             c += 45;
+            flushed = true;
         }
-        c + s.extra
+        let mut c = c + s.extra;
+        if self.prefetch_model {
+            // A repeated string instruction is decoded once.
+            let used = if cont { 0 } else { s.fetched };
+            let jumped = !self.rep_active
+                && (self.sregs[CS] != cs0 || self.ip != ip0.wrapping_add(s.fetched as u16));
+            c += self.biu(used, c, s.cycles);
+            if flushed || jumped {
+                self.flush();
+            }
+        }
+        c
+    }
+
+    /// Bus interface unit, for one instruction of `clocks` data-sheet
+    /// clocks that consumed `used` code bytes and ran `bus` EU bus cycles.
+    /// Returns the extra clocks the EU waited for code bytes.
+    ///
+    /// The 80186 prefetches a word (one 4-clock bus cycle) whenever the
+    /// bus is idle and its 6-byte queue has 2 bytes free. Data-sheet
+    /// clocks assume the bytes are already queued. Here the EU waits for
+    /// the opcode and ModRM byte before it starts; displacement and
+    /// immediate bytes may still arrive in bus clocks the instruction
+    /// leaves idle, and the EU waits at the end for any that did not.
+    /// Leftover idle clocks refill the queue.
+    fn biu(&mut self, used: u32, clocks: u32, bus: u32) -> u32 {
+        let mut stall = 0;
+        let head = used.min(2);
+        while self.queue < head {
+            stall += 4 - self.partial;
+            self.partial = 0;
+            self.queue += 2;
+        }
+        self.queue -= head;
+        let mut idle = clocks.saturating_sub(4 * bus) + self.partial;
+        self.partial = 0;
+        let mut tail = used - head;
+        while tail > 0 {
+            if self.queue == 0 {
+                if idle >= 4 {
+                    idle -= 4;
+                } else {
+                    stall += 4 - idle;
+                    idle = 0;
+                }
+                self.queue += 2;
+            }
+            let n = tail.min(self.queue);
+            self.queue -= n;
+            tail -= n;
+        }
+        while idle >= 4 && self.queue <= 4 {
+            self.queue += 2;
+            idle -= 4;
+        }
+        self.partial = if self.queue <= 4 { idle.min(3) } else { 0 };
+        stall
+    }
+
+    /// Queue flush on a jump or interrupt. Data-sheet transfer times
+    /// include fetching the first word at the target.
+    fn flush(&mut self) {
+        self.queue = if self.ip & 1 != 0 { 1 } else { 2 };
+        self.partial = 0;
     }
 
     fn exec<B: Bus>(&mut self, s: &mut Sys<B>) -> R<u32> {
@@ -1835,6 +1940,7 @@ mod tests {
         ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
         ram.mem[0x2000..0x2004].copy_from_slice(b"ABCD");
         let mut chip = I186::new();
+        chip.cpu.prefetch_model = false; // data-sheet clocks
         chip.cpu.sregs = [0, 0x0100, 0, 0];
         chip.cpu.ip = 0;
         let mut clocks = 0;
@@ -1847,6 +1953,47 @@ mod tests {
         assert_eq!(&ram.mem[0x3000..0x3004], b"ABCD");
         assert_eq!(chip.cpu.regs[CX], 0);
         assert_eq!(clocks, 8 + 8 * 4, "REP MOVS = 8+8n");
+    }
+
+    /// Clocks of each of the first `n` steps of `code`.
+    fn step_clocks(code: &[u8], n: usize, prefetch: bool) -> Vec<u32> {
+        let mut ram = Ram {
+            mem: vec![0; 0x100000],
+            io: vec![],
+        };
+        ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        let mut chip = I186::new();
+        chip.cpu.prefetch_model = prefetch;
+        chip.cpu.sregs = [0, 0x0100, 0, 0];
+        chip.cpu.ip = 0;
+        (0..n).map(|_| chip.step(&mut ram)).collect()
+    }
+
+    #[test]
+    fn prefetch_bus_limits_long_instructions() {
+        // 32 x mov ax,imm16: 3 bytes in 4 data-sheet clocks, but the BIU
+        // only delivers 2 bytes per 4-clock bus cycle -> 6 clocks each.
+        let code: Vec<u8> = (0..32).flat_map(|_| [0xB8, 0x34, 0x12]).collect();
+        let off = step_clocks(&code, 32, false);
+        assert!(off.iter().all(|&c| c == 4));
+        let on = step_clocks(&code, 32, true);
+        let steady: u32 = on[16..].iter().sum();
+        assert_eq!(steady, 16 * 6, "{on:?}");
+    }
+
+    #[test]
+    fn prefetch_hides_behind_slow_instructions() {
+        // mul cx (26-28 clocks, no bus cycles) lets the queue fill, so the
+        // following mov ax,imm16 runs at its data-sheet time; nops are
+        // never starved (1 byte per 3 clocks).
+        let mut code = Vec::new();
+        for _ in 0..8 {
+            code.extend([0xF7, 0xE1, 0xB8, 0x34, 0x12]);
+        }
+        let on = step_clocks(&code, 16, true);
+        assert!(on[4..].chunks(2).all(|p| p[1] == 4), "{on:?}");
+        let on = step_clocks(&[0x90; 64], 64, true);
+        assert!(on[8..].iter().all(|&c| c == 3), "{on:?}");
     }
 
     #[test]

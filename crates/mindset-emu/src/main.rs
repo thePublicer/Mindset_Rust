@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Local, NaiveDateTime, Timelike};
 use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::{Config, Machine, Model, RomSet, Rtc};
@@ -29,6 +29,9 @@ Machine:
   --m1001               Force 256 KB RAM / 32 KB VRAM
   --mindset2            Force 512 KB RAM / 128 KB VRAM
   --stereo              Fit the Slot 0 stereo sound module
+  --rtc <time>          Real-time clock at power-on: host, or YYYY-MM-DDTHH:MM:SS
+                        (default: host in a window, 1985-01-01T00:00:00 headless,
+                        so headless runs are deterministic)
   --nvram <file>        Battery-backed System MCU NVRAM (32 bytes; created on exit)
   --cart1 <file>        Left cartridge ROM (0x80000, up to 64 KB)
   --cart1-lo <file>     ... or split even (LO) / odd (HI) EPROMs, e.g. the
@@ -98,6 +101,7 @@ struct Args {
     hd: Option<PathBuf>,
     hd_readonly: bool,
     rs232: Option<String>,
+    rtc: Option<String>,
     rs232_baud: u32,
     rs232_log: bool,
     headless: bool,
@@ -128,6 +132,7 @@ fn parse_args() -> Result<Args, String> {
         hd: None,
         hd_readonly: false,
         rs232: None,
+        rtc: None,
         rs232_baud: 9600,
         rs232_log: false,
         headless: false,
@@ -168,6 +173,7 @@ fn parse_args() -> Result<Args, String> {
             "--save-disks" => a.save_disks = true,
             "--hd" => a.hd = Some(val("--hd")?.into()),
             "--hd-readonly" => a.hd_readonly = true,
+            "--rtc" => a.rtc = Some(val("--rtc")?),
             "--rs232" => a.rs232 = Some(val("--rs232")?),
             "--rs232-baud" => {
                 a.rs232_baud = val("--rs232-baud")?
@@ -246,8 +252,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
-fn host_rtc() -> Rtc {
-    let t = Local::now();
+fn rtc_of<T: Datelike + Timelike>(t: T) -> Rtc {
     Rtc {
         sec: t.second() as u8,
         min: t.minute() as u8,
@@ -289,7 +294,19 @@ fn run() -> Result<(), String> {
     m.trace = args.trace;
     m.board.io_log = args.io_log;
     m.board.gcp.log = args.gcp_log;
-    m.board.rtc = Some(host_rtc());
+    // Headless runs default to a fixed clock so they stay deterministic.
+    let rtc = match args.rtc.as_deref() {
+        Some("host") => rtc_of(Local::now()),
+        Some(t) => rtc_of(
+            NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S")
+                .map_err(|e| format!("--rtc {t}: {e} (expected YYYY-MM-DDTHH:MM:SS or host)"))?,
+        ),
+        None if args.headless => rtc_of(
+            NaiveDateTime::parse_from_str("1985-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S").unwrap(),
+        ),
+        None => rtc_of(Local::now()),
+    };
+    m.board.rtc = Some(rtc);
     if let Some(p) = &args.nvram {
         if let Ok(d) = std::fs::read(p) {
             if d.len() >= 32 {
