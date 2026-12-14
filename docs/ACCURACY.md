@@ -49,8 +49,8 @@ the FPGA core's reconstruction, not a measured response.
    Guy's video". MAME runs blits instantly, the FPGA at ~1 clock per operation.
 2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
    and odd-address fetches still deliver 2 bytes.
-3. The FDC has no seek step or head-settle time, and the disk turns whether or not the motor is
-   on (no spin-up).
+3. The floppy disk turns whether or not the motor is on (no spin-up), and the 765 never reports
+   an overrun.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
@@ -331,13 +331,39 @@ on its track. So:
 - FORMAT TRACK starts at the index pulse, asks for each sector's C, H, R, N one pitch apart and
   ends at the next index pulse: one revolution a track.
 
-Not modelled: seek step rate and head-settle time (SPECIFY), motor spin-up (the disk always
-turns), index pulses as a signal (the Mindset's 765 does not expose them). The FPGA core and MAME
+Not modelled: motor spin-up (the disk always turns), index pulses as a signal (the Mindset's
+765 does not expose them). The FPGA core and MAME
 do not model rotation. Effect: the DOS boot 14,002,409 -> 13,866,128 instructions (the CPU waits
 for sectors in the BIOS's polling loops); Vyper loads and its title-music tempo stays at 0.9975x,
 while the match with the real-hardware recording improves (correlation 0.64 -> 0.79); copy-
 protected Odesta Chess and GW-BASIC (AT.BAS, SATURN.BAS) still run; DOS 2.11 FORMAT formats a
 360 KB disk that mtools reads.
+
+## Floppy seek and head timing
+
+Seeks used to take a fixed 100 us (the FPGA core's figure). Now the 765 uses the times SPECIFY
+gives it. The BIOS sends CFh 02h and DOS DFh 02h, the IBM PC's values; at 250 kbit/s the 765's
+units are twice the data sheet's 8" ones, so:
+
+| SPECIFY field | Time | BIOS | DOS |
+|---|---|---|---|
+| SRT (step rate) | (16 - SRT) x 2 ms | 8 ms | 6 ms |
+| HUT (head unload) | HUT x 32 ms (0 = 512 ms) | 480 ms | 480 ms |
+| HLT (head load) | HLT x 4 ms (0 = 512 ms) | 4 ms | 4 ms |
+
+- SEEK steps |target - PCN| times and RECALIBRATE PCN times (at most 77), each one step time; the
+  seek interrupt comes after the last step (100 us when there is nothing to step). The head is
+  assumed to be where the PCN says.
+- Head load: a read, write, Read ID or format that finds the head unloaded (another drive's, or
+  more than HUT since the last such command ended) waits HLT before it looks for ID fields.
+- Head settle: the 765 does not time it; software does (the BIOS waits after a seek). The drive
+  cannot read until its head settles, modelled as 15 ms (typical for 5.25" DD drives) after the
+  last step pulse during which ID fields go by unread. A command started sooner waits for the
+  first ID field after it, which can cost a revolution.
+
+Effect: the DOS boot 13,866,128 -> 13,841,508 instructions; Vyper, Odesta Chess, GW-BASIC (AT.BAS,
+SATURN.BAS), DOS 2.11 FORMAT and both hard-disk boots unchanged in behaviour; Vyper's title tempo
+stays at 0.9975x (correlation 0.78).
 
 ## Vyper audio comparison
 

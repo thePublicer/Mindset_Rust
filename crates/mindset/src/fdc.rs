@@ -14,8 +14,10 @@
 //! allows, and the disk rotates (300 RPM: 6,250 byte times per turn, IBM
 //! MFM track layout), so a command waits for its sector to come round, a
 //! missing sector takes two index pulses, Read ID returns the sector under
-//! the head and Format runs from index to index. Seek step and head-settle
-//! times are not modelled yet.
+//! the head and Format runs from index to index. Seeks step at SPECIFY's
+//! step rate, the head loads (HLT) when a command finds it unloaded and
+//! unloads HUT after the last one, and ID fields are unreadable while the
+//! head settles after a step (the drive's settle time).
 
 use crate::timing::TU_PER_SEC;
 
@@ -39,6 +41,18 @@ const ID_TO_DATA: u64 = ID_FIELD + 22 + 16;
 /// Sector pitch of a standard 512-byte format: ID to data 60, data 512,
 /// CRC 2, gap 3 80 (the PC's GPL 50h).
 const SECTOR_PITCH: u64 = ID_TO_DATA + 512 + 2 + 80;
+const MS: u64 = 1000 * US;
+/// SPECIFY's units at 250 kbit/s (the 765 runs at half its 8" clock, so
+/// the data sheet's 1/16/2 ms units double): step rate (16 - SRT) * 2 ms,
+/// head unload HUT * 32 ms, head load HLT * 4 ms.
+const SRT_UNIT: u64 = 2 * MS;
+const HUT_UNIT: u64 = 32 * MS;
+const HLT_UNIT: u64 = 4 * MS;
+/// Head settle after the last step pulse (5.25" DD drives: 15 ms). The 765
+/// does not wait for it; the drive cannot read ID fields until it ends.
+const SETTLE_TIME: u64 = 15 * MS;
+/// Most step pulses RECALIBRATE issues before giving up.
+const RECAL_STEPS: u8 = 77;
 
 /// A mounted disk image, flattened to 512-byte sectors.
 #[derive(Clone)]
@@ -345,6 +359,19 @@ pub struct Fdc {
     id_at: Option<u64>,
     /// Earliest time the next data byte is available (MFM pacing).
     byte_ready_at: u64,
+    /// SPECIFY: step rate, head unload and head load times (raw fields).
+    srt: u8,
+    hut: u8,
+    hlt: u8,
+    /// Drive whose head is loaded, and until when (HUT after the last
+    /// command; u64::MAX while one runs).
+    head_us: u8,
+    head_until: u64,
+    /// Per drive: when the head has settled after its last step.
+    settle_until: [u64; 4],
+    /// The current command may not see an ID field before this time
+    /// (head load, settle).
+    search_from: u64,
 }
 
 impl Default for Fdc {
@@ -396,6 +423,13 @@ impl Fdc {
             seek_at: None,
             id_at: None,
             byte_ready_at: 0,
+            srt: 0,
+            hut: 0,
+            hlt: 0,
+            head_us: 0,
+            head_until: 0,
+            settle_until: [0; 4],
+            search_from: 0,
         }
     }
 
@@ -597,11 +631,57 @@ impl Fdc {
 
     /// Result (INT) at time `at`.
     fn result_at(&mut self, bytes: [u8; 7], at: u64) {
+        self.unload_after(at);
         self.res = bytes;
         self.res_n = 7;
         self.res_i = 0;
         self.st = St::IdWait;
         self.id_at = Some(at.max(self.now));
+    }
+
+    fn step_time(&self) -> u64 {
+        (16 - self.srt as u64) * SRT_UNIT
+    }
+
+    /// The head unloads HUT after a command ends (HUT 0 = 16 units).
+    fn unload_after(&mut self, end: u64) {
+        let hut = if self.hut == 0 { 16 } else { self.hut as u64 };
+        self.head_until = end + hut * HUT_UNIT;
+    }
+
+    /// A read/write-type command on drive `us` starts: load the head if
+    /// it is not (HLT; 0 = 128 units), and set when the ID search can
+    /// begin (after the head load and any head settle).
+    fn start_search(&mut self, us: u8) {
+        let load = if self.head_us == us && self.now < self.head_until {
+            0
+        } else {
+            let hlt = if self.hlt == 0 { 128 } else { self.hlt as u64 };
+            hlt * HLT_UNIT
+        };
+        self.head_us = us;
+        self.head_until = u64::MAX;
+        self.search_from = (self.now + load).max(self.settle_until[us as usize & 3]);
+    }
+
+    /// When the current command can first read an ID field.
+    fn origin(&self) -> u64 {
+        self.now.max(self.search_from)
+    }
+
+    /// Seek drive `us` by `steps` to cylinder `pcn`: the interrupt follows
+    /// the last step pulse; the head settles after it.
+    fn seek(&mut self, us: u8, steps: u64, pcn: u8, st0: u8) {
+        let t = if steps == 0 {
+            SEEK_DELAY
+        } else {
+            steps * self.step_time()
+        };
+        let at = self.now + t;
+        if steps > 0 {
+            self.settle_until[us as usize & 3] = at + SETTLE_TIME;
+        }
+        self.seek_at = Some((at, us, pcn, st0));
     }
 
     /// The first time at or after `t` that the head is `ofs` byte times
@@ -645,16 +725,17 @@ impl Fdc {
 
     /// When sector `r`'s first data byte is available, searching from now.
     fn data_ready_at(&self, us: u8, c: u8, h: u8, r: u8) -> u64 {
-        Self::time_at(self.now, self.id_offset(us, c, h, r)) + (ID_TO_DATA + 1) * BYTE_TIME
+        Self::time_at(self.origin(), self.id_offset(us, c, h, r)) + (ID_TO_DATA + 1) * BYTE_TIME
     }
 
     /// A sector that is not on the track: the 765 gives up at the second
     /// index pulse.
     fn not_found_at(&self) -> u64 {
-        Self::time_at(self.now + 1, 0) + REV_TIME
+        Self::time_at(self.origin() + 1, 0) + REV_TIME
     }
 
     fn result_now_int(&mut self, bytes: [u8; 7]) {
+        self.unload_after(self.now);
         self.res = bytes;
         self.res_n = 7;
         self.res_i = 0;
@@ -677,6 +758,9 @@ impl Fdc {
         let st0_err = 0x40 | (hd << 2) | us;
         match self.op {
             0x03 => {
+                self.srt = a[0] >> 4;
+                self.hut = a[0] & 0xF;
+                self.hlt = a[1] >> 1;
                 self.non_dma = a[1] & 1 != 0;
                 self.st = St::Idle;
             }
@@ -696,7 +780,10 @@ impl Fdc {
             0x07 => {
                 self.busy |= 1 << us;
                 let st0 = if us >= 2 { 0x70 | us } else { 0x20 | us };
-                self.seek_at = Some((self.now + SEEK_DELAY, us, 0, st0));
+                // Steps out until TRK0 (the head is where the PCN says).
+                let steps = self.pcn[us as usize].min(RECAL_STEPS) as u64;
+                let steps = if us >= 2 { 0 } else { steps };
+                self.seek(us, steps, 0, st0);
                 self.st = St::Idle;
             }
             0x08 => {
@@ -712,10 +799,12 @@ impl Fdc {
             }
             0x0F => {
                 self.busy |= 1 << us;
-                self.seek_at = Some((self.now + SEEK_DELAY, us, a[1], 0x20 | (hd << 2) | us));
+                let steps = self.pcn[us as usize].abs_diff(a[1]) as u64;
+                self.seek(us, steps, a[1], 0x20 | (hd << 2) | us);
                 self.st = St::Idle;
             }
             0x0A => {
+                self.start_search(us);
                 let pcn = self.pcn[us as usize];
                 let (ok, key) = match self.disk(us) {
                     Some(d) => {
@@ -736,7 +825,12 @@ impl Fdc {
                     let n = self.layout(us, pcn, hd);
                     let pitch = Self::pitch(n);
                     let (at, slot) = (0..n)
-                        .map(|s| (Self::time_at(self.now, INDEX_GAP + s as u64 * pitch), s))
+                        .map(|s| {
+                            (
+                                Self::time_at(self.origin(), INDEX_GAP + s as u64 * pitch),
+                                s,
+                            )
+                        })
                         .min()
                         .unwrap_or((self.now, 0));
                     let r = if key {
@@ -753,6 +847,7 @@ impl Fdc {
                 }
             }
             0x06 | 0x0C | 0x05 | 0x09 => {
+                self.start_search(us);
                 let write = matches!(self.op, 0x05 | 0x09);
                 self.cur_us = us;
                 self.cur_hd = hd;
@@ -791,6 +886,7 @@ impl Fdc {
                 }
             }
             0x0D => {
+                self.start_search(us);
                 let pcn = self.pcn[us as usize];
                 self.cur_us = us;
                 self.cur_hd = hd;
@@ -823,7 +919,7 @@ impl Fdc {
                     // Formatting starts at the index pulse; the 765 asks
                     // for each sector's C, H, R, N before its ID field.
                     self.st = St::FmtId;
-                    self.byte_ready_at = Self::time_at(self.now, INDEX_GAP);
+                    self.byte_ready_at = Self::time_at(self.origin(), INDEX_GAP);
                 }
             }
             _ => self.result(&[0x80]),
@@ -1062,12 +1158,94 @@ mod tests {
         f.drives[0] = Some(disk360());
         // Between sector 4's and sector 5's ID fields.
         let t = (INDEX_GAP + 3 * SECTOR_PITCH + 30) * BYTE_TIME;
+        specify_bios(&mut f, t); // head load 4 ms: still before sector 5
         for b in [0x4A, 0x00] {
             f.fifo_write(b, t);
         }
         f.run_until(t + REV_TIME);
         assert_eq!(f.st, St::Result);
         assert_eq!(f.res[5], 5);
+    }
+
+    /// SPECIFY SRT=C (8 ms steps), HUT=F (480 ms), HLT=1 (4 ms), DMA.
+    fn specify_bios(f: &mut Fdc, t: u64) {
+        for b in [0x03, 0xCF, 0x02] {
+            f.fifo_write(b, t);
+        }
+    }
+
+    /// Time of the seek interrupt after `cmd` at `t`.
+    fn seek_done(f: &mut Fdc, t: u64, cmd: &[u8]) -> u64 {
+        for &b in cmd {
+            f.fifo_write(b, t);
+        }
+        let mut u = t;
+        while !f.int {
+            u += 100 * US;
+            f.run_until(u);
+        }
+        f.irq_clear();
+        f.fifo_write(0x08, u); // SENSE INTERRUPT STATUS
+        f.fifo_read(u);
+        f.fifo_read(u);
+        u - t
+    }
+
+    #[test]
+    fn seek_steps_at_the_specified_rate() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        specify_bios(&mut f, 0);
+        // SEEK 0 -> 10: ten 8 ms steps.
+        let d = seek_done(&mut f, 0, &[0x0F, 0x00, 10]);
+        assert!((80 * MS..80 * MS + 100 * US).contains(&d), "{d}");
+        assert_eq!(f.pcn[0], 10);
+        // SEEK 10 -> 7: three steps.
+        let d = seek_done(&mut f, MS * 1000, &[0x0F, 0x00, 7]);
+        assert!((24 * MS..24 * MS + 100 * US).contains(&d), "{d}");
+        // RECALIBRATE from 7: seven steps out to track 0.
+        let d = seek_done(&mut f, MS * 2000, &[0x07, 0x00]);
+        assert!((56 * MS..56 * MS + 100 * US).contains(&d), "{d}");
+        assert_eq!(f.pcn[0], 0);
+        // Already there: no steps.
+        let d = seek_done(&mut f, MS * 3000, &[0x0F, 0x00, 0]);
+        assert!(d <= SEEK_DELAY + 100 * US);
+    }
+
+    #[test]
+    fn head_settles_before_ids_are_read() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        specify_bios(&mut f, 0);
+        // Seek to cylinder 1 so the last step ends at a known angle, then
+        // read at once: sector 1's ID passes during the 15 ms settle.
+        let t0 = REV_TIME * 5;
+        let d = seek_done(&mut f, t0, &[0x0F, 0x00, 1]);
+        let t = t0 + d;
+        let step_end = t0 + 8 * MS;
+        for b in [0x46, 0x00, 0x01, 0x00, 0x01, 0x02, 0x09, 0x2A, 0xFF] {
+            f.fifo_write(b, t);
+        }
+        let id1 = f.byte_ready_at - (ID_TO_DATA + 1) * BYTE_TIME;
+        assert!(id1 >= step_end + SETTLE_TIME, "ID found during settle");
+        assert!(id1 >= t + 4 * MS, "head load (HLT) first");
+    }
+
+    #[test]
+    fn head_stays_loaded_for_hut() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        specify_bios(&mut f, 0);
+        f.start_search(0);
+        assert_eq!(f.search_from, 4 * MS, "unloaded: HLT");
+        f.unload_after(10 * MS);
+        f.now = 400 * MS;
+        f.start_search(0);
+        assert_eq!(f.search_from, 400 * MS, "within HUT: loaded");
+        f.unload_after(400 * MS);
+        f.now = 900 * MS;
+        f.start_search(0);
+        assert_eq!(f.search_from, 904 * MS, "HUT (480 ms) expired: HLT again");
     }
 
     #[test]
