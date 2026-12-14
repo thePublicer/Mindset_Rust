@@ -1,10 +1,10 @@
 //! Host pointer capture for the window: read the cursor's global position,
 //! warp it back to an anchor point, and tell whether our app has focus.
 //! minifb has no pointer lock (and its macOS `is_active()` is unreliable),
-//! so these go to the OS directly. `SUPPORTED` is false where there is no
-//! backend; the window then falls back to feeding motion over it.
-
-use std::ffi::c_void;
+//! so these go to the OS directly: CoreGraphics on macOS, user32 on Windows,
+//! Xlib elsewhere (minifb is built X11-only; under Wayland it runs on XWayland,
+//! which turns a hidden cursor plus warps into a pointer lock). Where
+//! `supported()` is false the window follows motion over it instead.
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -29,7 +29,9 @@ mod imp {
         fn CFRelease(cf: *const c_void);
     }
 
-    pub const SUPPORTED: bool = true;
+    pub fn supported() -> bool {
+        true
+    }
 
     /// Global cursor position in points (origin top-left of the main display).
     pub fn cursor() -> Option<(f64, f64)> {
@@ -53,7 +55,7 @@ mod imp {
     }
 
     /// Whether this application is the active (frontmost) one.
-    pub fn focused(_win: *mut c_void) -> bool {
+    pub fn focused(_win: &mut minifb::Window) -> bool {
         use objc2::msg_send;
         use objc2::runtime::{AnyClass, AnyObject, Bool};
         let Some(cls) = AnyClass::get(c"NSApplication") else {
@@ -87,7 +89,9 @@ mod imp {
         fn GetForegroundWindow() -> *mut c_void;
     }
 
-    pub const SUPPORTED: bool = true;
+    pub fn supported() -> bool {
+        true
+    }
 
     pub fn cursor() -> Option<(f64, f64)> {
         let mut p = POINT { x: 0, y: 0 };
@@ -100,25 +104,89 @@ mod imp {
         }
     }
 
-    pub fn focused(win: *mut c_void) -> bool {
-        unsafe { GetForegroundWindow() == win }
+    pub fn focused(win: &mut minifb::Window) -> bool {
+        unsafe { GetForegroundWindow() == win.get_window_handle() }
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
-    use std::ffi::c_void;
-    pub const SUPPORTED: bool = false;
+    use std::os::raw::{c_int, c_uint};
+    use x11_dl::xlib::{Display, Window, Xlib};
+
+    /// Our own connection to the X server (minifb keeps its own private).
+    struct X {
+        lib: Xlib,
+        dpy: *mut Display,
+        root: Window,
+    }
+
+    thread_local! {
+        static X11: Option<X> = unsafe {
+            let lib = Xlib::open().ok()?;
+            let dpy = (lib.XOpenDisplay)(std::ptr::null());
+            if dpy.is_null() {
+                return None;
+            }
+            let root = (lib.XDefaultRootWindow)(dpy);
+            Some(X { lib, dpy, root })
+        };
+    }
+
+    pub fn supported() -> bool {
+        X11.with(|x| x.is_some())
+    }
+
+    pub fn cursor() -> Option<(f64, f64)> {
+        X11.with(|x| {
+            let x = x.as_ref()?;
+            let (mut r, mut c): (Window, Window) = (0, 0);
+            let (mut rx, mut ry, mut wx, mut wy): (c_int, c_int, c_int, c_int) = (0, 0, 0, 0);
+            let mut mask: c_uint = 0;
+            let ok = unsafe {
+                (x.lib.XQueryPointer)(
+                    x.dpy, x.root, &mut r, &mut c, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+                )
+            };
+            (ok != 0).then_some((rx as f64, ry as f64))
+        })
+    }
+
+    pub fn warp(px: f64, py: f64) {
+        X11.with(|x| {
+            if let Some(x) = x {
+                unsafe {
+                    (x.lib.XWarpPointer)(x.dpy, 0, x.root, 0, 0, 0, 0, px as c_int, py as c_int);
+                    (x.lib.XFlush)(x.dpy);
+                }
+            }
+        })
+    }
+
+    /// minifb's X11 backend tracks FocusIn/FocusOut correctly.
+    pub fn focused(win: &mut minifb::Window) -> bool {
+        win.is_active()
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    pub fn supported() -> bool {
+        false
+    }
     pub fn cursor() -> Option<(f64, f64)> {
         None
     }
     pub fn warp(_x: f64, _y: f64) {}
-    pub fn focused(_win: *mut c_void) -> bool {
+    pub fn focused(_win: &mut minifb::Window) -> bool {
         false
     }
 }
 
-pub const SUPPORTED: bool = imp::SUPPORTED;
+/// Whether pointer capture works here (on Linux: an X display could be opened).
+pub fn supported() -> bool {
+    imp::supported()
+}
 
 pub fn cursor() -> Option<(f64, f64)> {
     imp::cursor()
@@ -128,7 +196,8 @@ pub fn warp(x: f64, y: f64) {
     imp::warp(x, y)
 }
 
-pub fn focused(win: *mut c_void) -> bool {
+/// Whether the emulator window (or app) has the input focus.
+pub fn focused(win: &mut minifb::Window) -> bool {
     imp::focused(win)
 }
 
@@ -139,7 +208,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pointer_warp_round_trip() {
-        if !super::SUPPORTED {
+        if !super::supported() {
             return;
         }
         let (x, y) = super::cursor().expect("cursor position");

@@ -31,8 +31,8 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.
-- [ ] **Mouse pointer capture on Linux**: macOS and Windows capture by warping the pointer
-      back each frame (`crates/mindset-emu/src/pointer.rs`); Linux still follows motion over the window.
+- [ ] **Play-test mouse capture on Windows and Linux** (X11 and Wayland/XWayland); only macOS
+      has been tried (`crates/mindset-emu/src/pointer.rs`).
 - [ ] **Gamepads on Linux/Windows**: try gilrs pads there (macOS is play-tested).
 
 ## Accuracy

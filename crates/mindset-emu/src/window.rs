@@ -103,12 +103,12 @@ const PX_PER_COUNT: f64 = 2.0;
 
 /// Host pointer -> Mindset mouse.
 ///
-/// With pointer capture (macOS, Windows): a click on the window captures the
+/// With pointer capture (macOS, Windows, X11): a click on the window captures the
 /// pointer (that click is not passed on); the host cursor is hidden and put back
 /// on the spot clicked every frame, so motion never runs out at a screen edge.
 /// Ctrl+Shift+G or switching to another app releases it.
 ///
-/// Without (other platforms): motion over the window becomes counts, the host
+/// Without (no X display, other platforms): motion over the window becomes counts, the host
 /// cursor is hidden there, and buttons are released when the pointer leaves.
 struct HostMouse {
     capture: bool,
@@ -127,7 +127,7 @@ struct HostMouse {
 impl HostMouse {
     fn new(scale: f64) -> Self {
         HostMouse {
-            capture: crate::pointer::SUPPORTED,
+            capture: crate::pointer::supported(),
             captured: false,
             anchor: (0.0, 0.0),
             swallow: false,
@@ -186,7 +186,7 @@ impl HostMouse {
         }
         let left = win.get_mouse_down(MouseButton::Left);
         if self.captured {
-            if release_keys || !crate::pointer::focused(win.get_window_handle()) {
+            if release_keys || !crate::pointer::focused(win) {
                 return self.release(win, m);
             }
             if let Some((x, y)) = crate::pointer::cursor() {
@@ -208,7 +208,7 @@ impl HostMouse {
             m.board.keys.mouse_right = win.get_mouse_down(MouseButton::Right);
         } else if left
             && win.get_mouse_pos(MouseMode::Discard).is_some()
-            && crate::pointer::focused(win.get_window_handle())
+            && crate::pointer::focused(win)
             && self.grab(win)
         {
             self.swallow = true;
@@ -254,7 +254,7 @@ pub fn run(
         _ => (Scale::X4, 4.0),
     };
     let mut win = Window::new(
-        if crate::pointer::SUPPORTED {
+        if crate::pointer::supported() {
             TITLE
         } else {
             "Mindset — F12: reset, F11: System Configuration"
@@ -268,6 +268,8 @@ pub fn run(
     )
     .map_err(|e| e.to_string())?;
     let mut mouse = HostMouse::new(factor);
+    #[cfg(not(feature = "gamepad"))]
+    let _ = pad_log;
 
     #[cfg(feature = "gamepad")]
     let mut pads = match crate::gamepad::Gamepads::open() {

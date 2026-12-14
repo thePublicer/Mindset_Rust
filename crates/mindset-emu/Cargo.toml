@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["window", "audio", "gamepad"]
-window = ["dep:minifb", "dep:objc2"]
+window = ["dep:minifb", "dep:objc2", "dep:x11-dl"]
 audio = ["dep:cpal"]
 gamepad = [
     "window",
@@ -24,7 +24,10 @@ gamepad = [
 mindset = { path = "../mindset" }
 png = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-minifb = { version = "0.27", optional = true }
+# X11 only on Linux (Wayland sessions run it under XWayland): Wayland
+# offers no pointer warp, and minifb does not expose what pointer
+# locking would need, so mouse capture needs the X11 backend.
+minifb = { version = "0.27", optional = true, default-features = false, features = ["x11"] }
 cpal = { version = "0.15", optional = true }
 
 # Gamepads: Apple's GameController framework on macOS (it decodes the
@@ -48,3 +51,8 @@ objc2-game-controller = { version = "0.3", optional = true, default-features = f
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 gilrs = { version = "0.11", optional = true }
+
+# Mouse capture on Linux: XQueryPointer / XWarpPointer (loaded at run time,
+# like minifb's own X11 backend).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11-dl = { version = "2.21", optional = true }
