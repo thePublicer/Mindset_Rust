@@ -31,6 +31,21 @@ const DMA_WORD: u16 = 1 << 0;
 /// Clocks for one DMA transfer (fetch + deposit bus cycles).
 const DMA_XFER_CLOCKS: u32 = 8;
 
+/// Chip-select wait states (each register's R1:R0 field), decoded
+/// from the chip-select registers whenever one is written.
+#[derive(Clone, Debug, Default)]
+struct CsMap {
+    /// UCS: start of the upper block (it ends at FFFFFh).
+    ucs: (u32, u32),
+    /// LCS: last address of the lower block (it starts at 0).
+    lcs: Option<(u32, u32)>,
+    /// MCS0-3: start, end (exclusive).
+    mcs: Option<(u32, u32, u32)>,
+    /// PCS0-6: base, in memory space, PCS0-3 waits, PCS4-6 waits, PCS
+    /// lines decoded (7, or 5 when PCS5/6 are latched A1/A2 instead).
+    pcs: Option<(u32, bool, u32, u32, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Pcb {
     pub relreg: u16,
@@ -69,6 +84,9 @@ pub struct Pcb {
     pub dma_con: [u16; 2],
     dma_tmr_pend: [bool; 2],
     dma_last_ch: usize,
+    /// Chip-select registers written since reset (bit n = 0x50 + n).
+    cs_written: u8,
+    cs_map: CsMap,
     ext_drq: [bool; 2],
 }
 
@@ -108,11 +126,79 @@ impl Pcb {
             dma_con: [0; 2],
             dma_tmr_pend: [false; 2],
             dma_last_ch: 0,
+            cs_written: 0,
+            cs_map: CsMap {
+                // UMCS resets to FFFBh: FFC00h-FFFFFh, 3 wait states.
+                ucs: (0xFFC00, 3),
+                ..CsMap::default()
+            },
             ext_drq: [false; 2],
         }
     }
 
     /// Reset all registers; the external pin levels are kept.
+    /// Rebuild the chip-select map. As on the 80186, LCS works once LMCS
+    /// is written, MCS once MMCS and MPCS are, and PCS once PACS and MPCS
+    /// are.
+    fn decode_cs(&mut self) {
+        let w = self.cs_written;
+        let waits = |r: u16| (r & 3) as u32;
+        let mut m = CsMap {
+            ucs: (((self.umcs & 0xFFC0) as u32) << 4, waits(self.umcs)),
+            ..CsMap::default()
+        };
+        if w & 2 != 0 {
+            m.lcs = Some((
+                (((self.lmcs & 0x3FC0) as u32) << 4) | 0x3FF,
+                waits(self.lmcs),
+            ));
+        }
+        if w & 0x18 == 0x18 {
+            let start = ((self.mmcs & 0xFE00) as u32) << 4;
+            let size = ((self.mpcs >> 8) & 0x7F) as u32 * 8 * 1024;
+            m.mcs = Some((start, start + size, waits(self.mmcs)));
+        }
+        if w & 0x14 == 0x14 {
+            let base = ((self.pacs & 0xFFC0) as u32) << 4;
+            let mem = self.mpcs & 0x40 != 0;
+            let lines = if self.mpcs & 0x80 != 0 { 7 } else { 5 };
+            m.pcs = Some((base, mem, waits(self.pacs), waits(self.mpcs), lines));
+        }
+        self.cs_map = m;
+    }
+
+    fn pcs_waits(&self, addr: u32, mem: bool) -> Option<u32> {
+        let (base, pmem, w03, w46, lines) = self.cs_map.pcs?;
+        if pmem != mem || addr < base || addr >= base + 128 * lines {
+            return None;
+        }
+        Some(if addr - base < 4 * 128 { w03 } else { w46 })
+    }
+
+    /// Wait states the chip-select unit inserts in a memory bus cycle.
+    pub fn mem_waits(&self, addr: u32) -> u32 {
+        let m = &self.cs_map;
+        if addr >= m.ucs.0 {
+            return m.ucs.1;
+        }
+        if let Some((end, w)) = m.lcs {
+            if addr <= end {
+                return w;
+            }
+        }
+        if let Some((start, end, w)) = m.mcs {
+            if (start..end).contains(&addr) {
+                return w;
+            }
+        }
+        self.pcs_waits(addr, true).unwrap_or(0)
+    }
+
+    /// Wait states the chip-select unit inserts in an I/O bus cycle.
+    pub fn io_waits(&self, port: u16) -> u32 {
+        self.pcs_waits(port as u32, false).unwrap_or(0)
+    }
+
     pub fn reset(&mut self) {
         let lines = self.ext_level;
         let drq = self.ext_drq;
@@ -391,11 +477,17 @@ impl Pcb {
             0x30 => self.tmr_cnt[2] = v,
             0x31 => self.tmr_maxa[2] = v,
             0x33 => self.tmr_con[2] = Self::tmr_con_write(self.tmr_con[2], v, 0x1FDE, true),
-            0x50 => self.umcs = v | 0xC038,
-            0x51 => self.lmcs = (v & 0x3FFF) | 0x0038,
-            0x52 => self.pacs = v | 0x0038,
-            0x53 => self.mmcs = v | 0x01F8,
-            0x54 => self.mpcs = v | 0x8038,
+            0x50..=0x54 => {
+                match reg {
+                    0x50 => self.umcs = v | 0xC038,
+                    0x51 => self.lmcs = (v & 0x3FFF) | 0x0038,
+                    0x52 => self.pacs = v | 0x0038,
+                    0x53 => self.mmcs = v | 0x01F8,
+                    _ => self.mpcs = v | 0x8038,
+                }
+                self.cs_written |= 1 << (reg - 0x50);
+                self.decode_cs();
+            }
             0x60 | 0x68 => {
                 let c = ((reg >> 3) & 1) as usize;
                 self.dma_src[c] = (self.dma_src[c] & 0xF0000) | v as u32;
@@ -611,6 +703,16 @@ impl Pcb {
         let src_io = con & DMA_SRC_MEM == 0;
         let dst_io = con & DMA_DST_MEM == 0;
         let mut clocks = DMA_XFER_CLOCKS;
+        // Chip-select wait states, per bus cycle (two for an odd word).
+        let cycles = |a: u32| if word && a & 1 != 0 { 2 } else { 1 };
+        let waits = |io: bool, a: u32| {
+            if io {
+                self.io_waits(a as u16)
+            } else {
+                self.mem_waits(a)
+            }
+        };
+        clocks += cycles(src) * waits(src_io, src) + cycles(dst) * waits(dst_io, dst);
 
         let data = if word {
             if src & 1 == 0 {
@@ -696,6 +798,48 @@ fn wr<B: Bus>(bus: &mut B, io: bool, addr: u32, sel: ByteSel, data: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chip_select_wait_states() {
+        let mut p = Pcb::new();
+        // At reset only UCS works: FFC00h-FFFFFh with 3 wait states.
+        assert_eq!(p.mem_waits(0xFFFF0), 3);
+        assert_eq!(p.mem_waits(0xFF000), 0);
+        assert_eq!(p.io_waits(0x8000), 0);
+        // The Mindset BIOS's values.
+        for (r, v) in [
+            (0x50, 0xE03C),
+            (0x51, 0x3FFC),
+            (0x52, 0x083B),
+            (0x53, 0xA1F8),
+        ] {
+            p.write(r, WORD, v);
+        }
+        assert_eq!(p.mem_waits(0xE0000), 0);
+        assert_eq!(p.mem_waits(0x3FFFE), 0);
+        // PCS needs MPCS as well.
+        assert_eq!(p.io_waits(0x8000), 0);
+        p.write(0x54, WORD, 0x90B9);
+        // PCS0-3 (8000h-81FFh): 3 wait states; PCS4-6 (8200h-837Fh): 1.
+        assert_eq!(p.io_waits(0x8000), 3);
+        assert_eq!(p.io_waits(0x81FE), 3);
+        assert_eq!(p.io_waits(0x8200), 1);
+        assert_eq!(p.io_waits(0x8300), 1);
+        assert_eq!(p.io_waits(0x837E), 1);
+        assert_eq!(p.io_waits(0x8380), 0);
+        assert_eq!(p.io_waits(0x7FFE), 0);
+        // MCS0-3: A0000h-BFFFFh, 0 wait states; carts have no chip select.
+        assert_eq!(p.mem_waits(0xB8000), 0);
+        assert_eq!(p.mem_waits(0x80000), 0);
+        // R1:R0 = 2 on MMCS gives frame-buffer accesses 2 wait states.
+        p.write(0x53, WORD, 0xA1FA);
+        assert_eq!(p.mem_waits(0xB8000), 2);
+        assert_eq!(p.mem_waits(0xC0000), 0);
+        // With EX = 0, PCS5/6 become address outputs.
+        p.write(0x54, WORD, 0x9039);
+        assert_eq!(p.io_waits(0x8200), 1);
+        assert_eq!(p.io_waits(0x8280), 0);
+    }
 
     #[test]
     fn reset_state() {

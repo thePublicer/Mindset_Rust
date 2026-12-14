@@ -66,7 +66,7 @@ impl<B: Bus> Sys<'_, B> {
                 w as u8
             };
         }
-        self.extra += self.bus.mem_wait(addr);
+        self.extra += self.bus.mem_wait(addr) + self.pcb.mem_waits(addr);
         if addr & 1 != 0 {
             (self.bus.mem_read(addr & !1, HI) >> 8) as u8
         } else {
@@ -82,7 +82,7 @@ impl<B: Bus> Sys<'_, B> {
             self.pcb.write(r, if addr & 1 != 0 { HI } else { LO }, d);
             return;
         }
-        self.extra += self.bus.mem_wait(addr);
+        self.extra += self.bus.mem_wait(addr) + self.pcb.mem_waits(addr);
         if addr & 1 != 0 {
             self.bus.mem_write(addr & !1, HI, d)
         } else {
@@ -104,7 +104,7 @@ impl<B: Bus> Sys<'_, B> {
         if let Some(r) = self.pcb.decode_mem(a) {
             return self.pcb.read(r);
         }
-        self.extra += self.bus.mem_wait(a);
+        self.extra += self.bus.mem_wait(a) + self.pcb.mem_waits(a);
         self.bus.mem_read(a, WORD)
     }
 
@@ -121,7 +121,7 @@ impl<B: Bus> Sys<'_, B> {
             self.pcb.write(r, WORD, v);
             return;
         }
-        self.extra += self.bus.mem_wait(a);
+        self.extra += self.bus.mem_wait(a) + self.pcb.mem_waits(a);
         self.bus.mem_write(a, WORD, v)
     }
 
@@ -135,6 +135,7 @@ impl<B: Bus> Sys<'_, B> {
                 w as u8
             };
         }
+        self.extra += self.pcb.io_waits(port);
         if port & 1 != 0 {
             (self.bus.io_read(port & !1, HI) >> 8) as u8
         } else {
@@ -153,6 +154,7 @@ impl<B: Bus> Sys<'_, B> {
         if let Some(r) = self.pcb.decode_io(port) {
             return self.pcb.read(r);
         }
+        self.extra += self.pcb.io_waits(port);
         self.bus.io_read(port, WORD)
     }
 
@@ -164,6 +166,7 @@ impl<B: Bus> Sys<'_, B> {
             self.pcb.write(r, sel, d);
             return;
         }
+        self.extra += self.pcb.io_waits(port);
         self.bus.io_write(port & !1, sel, d)
     }
 
@@ -179,6 +182,7 @@ impl<B: Bus> Sys<'_, B> {
             self.pcb.write(r, WORD, v);
             return;
         }
+        self.extra += self.pcb.io_waits(port);
         self.bus.io_write(port, WORD, v)
     }
 }

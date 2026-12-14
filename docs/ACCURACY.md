@@ -185,6 +185,55 @@ on the Mindset II with `--hd-type 0`; with type 2 the Mindset II translates CHS 
 loads DOS from the wrong sectors (LBA 142 instead of 74) and hangs. On a cold boot the
 Mindset II also waits up to 20 s for a second drive (unit 1) before its "Press any key" prompt.
 
+## 80186 chip-select wait states
+
+The 80186's chip-select unit inserts 0-3 wait states (the R1:R0 field of each chip-select
+register) into every bus cycle in its range, now modelled for CPU data and I/O cycles and DMA
+transfers. The BIOS programs:
+
+| Register | Value | Range | Wait states |
+|---|---|---|---|
+| UMCS | E03Ch | ROM, E0000h-FFFFFh | 0 |
+| LMCS | 3FFCh | RAM, 00000h-3FFFFh | 0 |
+| MMCS/MPCS | A1F8h / 90B9h | MCS0-3, A0000h-BFFFFh (frame buffer) | 0 (+ board READY) |
+| PACS | 083Bh | PCS0-3, I/O 8000h-81FFh | 3 (+ READY) |
+| MPCS | 90B9h | PCS4-6, I/O 8200h-837Fh (sound, GCP, VDP) | 1 (+ READY) |
+
+So memory runs without wait states, while every I/O access to the board's peripherals takes 3
+extra clocks (8000h-81FFh) or 1 (8200h-837Fh). As on the chip, UCS works from reset (FFC00h-FFFFFh,
+3 wait states) and LCS, MCS and PCS only once their registers are written (MCS and PCS also need
+MPCS). Cartridges (80000h-9FFFFh, C0000h-DFFFFh) have no chip select; their 0/1 wait state
+(Developer's Guide 8-1, set by ROM/RAM CART STATUS) is board hardware on READY and is not
+modelled. Not modelled either: wait states in prefetch cycles (code runs from 0-wait UCS/LCS once
+the BIOS has set them, so only the first few instructions after reset are affected) and in
+interrupt acknowledge cycles. Effect: the DOS boot 14,045,250 -> 14,050,653 instructions (more
+polling time), SAMPLE2 +0.02%, SATURN +0.10%; Vyper's tempo against the real-hardware recording
+stays at 1.00x (0.9975x, within the 0.25% step) and the match improves (correlation 0.68 ->
+0.75).
+
+## Blitter speed vs real hardware
+
+tschak909's YouTube video "MINDSET Computer Demo: BLITTER speed." (Aug 2019, a real Mindset
+filmed on a monitor, 60 fps) runs 128 16x16 16-colour ghosts per BIOS BLT COPY call (INT EFh
+AH=08h) at random positions, repeated. `tools/blt128.asm` does the same (opaque, as the video's
+black gaps between ghosts show; new random positions each pass; ghost data in system RAM). Its
+program is not public, so this compares how fast the pile churns: the fraction of the ghost area
+that changes between frames 1, 2, 3, 4, 6, 8 and 16 frames apart, divided by the change between
+unrelated frames:
+
+| Frames apart | 1 | 2 | 3 | 4 | 6 | 8 | 16 |
+|---|---|---|---|---|---|---|---|
+| Video | 0.354 | 0.538 | 0.659 | 0.746 | 0.833 | 0.885 | 0.976 |
+| Emulator | 0.326 | 0.535 | 0.669 | 0.754 | 0.853 | 0.902 | 0.964 |
+
+The best time-scale fit puts real hardware at 0.97x the emulator's speed, with the fit error
+doubling at 0.8x or 1.2x: the emulator's BIOS + GCP blit path (~20 passes of 128 ghosts per
+second, ~2,600 blits/s) matches real hardware within about 10%. The test is dominated by the
+BIOS's per-blit software (GCP_CLOCKS_PER_OP 1 -> 2 -> 4 only moves it 20 -> 19 -> 17 passes/s), so
+it bounds the GCP's own speed only loosely (roughly 3 CPU clocks per memory operation at most).
+Unknowns: the demo's own per-pass overhead (C `rand()` and its loop), its exact region and ghost
+image, and the camera's exposure.
+
 ## DRAM refresh
 
 Nothing on the CPU board refreshes DRAM by itself: the frame-buffer control sheet starts a RAS
