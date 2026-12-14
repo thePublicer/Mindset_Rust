@@ -37,7 +37,9 @@ pub struct Rtc {
 /// one-clock BRAM. Real GCP timing is undocumented, so this models the
 /// FPGA (~1 CPU clock per 16-bit operation) until measured on hardware.
 /// The CPU runs on meanwhile (the GCP's BUSY pin drives the 80186's TEST
-/// pin, so WAIT stalls until it is done); bus contention is not modelled.
+/// pin, so WAIT stalls until it is done). Bus contention: each GCP access
+/// outside the frame buffer holds the CPU (HOLD) for this long, and each
+/// CPU frame-buffer access during a frame-buffer command waits this long.
 pub const GCP_CLOCKS_PER_OP: u32 = 1;
 
 pub struct Board {
@@ -85,6 +87,13 @@ pub struct Board {
     next_line: u64,
     /// When the started GCP command completes (TU).
     gcp_done_at: u64,
+    /// The started GCP command uses the frame buffer (graphics bus).
+    gcp_fb: bool,
+    /// CPU frame-buffer accesses that waited for the GCP (statistics).
+    pub gcp_fb_waits: u64,
+    /// CPU clocks the GCP held the 80186 off its bus (HOLD), charged to
+    /// the CPU's current step.
+    stall: u32,
     pub new_frame: bool,
     pub io_log: bool,
 }
@@ -136,6 +145,9 @@ impl Board {
             now: 0,
             next_line: TU_LINE,
             gcp_done_at: 0,
+            gcp_fb: false,
+            gcp_fb_waits: 0,
+            stall: 0,
             new_frame: false,
             io_log: false,
         }
@@ -197,7 +209,7 @@ impl Board {
     /// Bring every device up to time `t` (TU).
     /// Signal completion of the GCP's started command.
     fn finish_gcp(&mut self) {
-        let mut gm = GcpBus { board: self };
+        let mut gm = GcpBus::new(self);
         let mut gcp = std::mem::take(&mut gm.board.gcp);
         gcp.finish(&mut gm);
         self.gcp = gcp;
@@ -483,15 +495,23 @@ impl Board {
             0x8280..=0x8283 if lo => self.sys.host_write(a0, b),
             0x82A0..=0x82A3 if lo => self.snd.host_write(a0, b),
             0x8300 | 0x8301 => {
-                let mut gm = GcpBus { board: self };
+                let mut gm = GcpBus::new(self);
                 let mut gcp = std::mem::take(&mut gm.board.gcp);
                 // The memory effects happen now; status and INTR come when
                 // the GCP's busy time is up (`sync`). The BIOS WAITs (TEST =
                 // BUSY) before starting another command; if one comes early
                 // anyway the previous one completes first.
                 let ops = gcp.start(&mut gm);
+                let (fb_ops, sys_ops) = (gm.fb_ops, gm.sys_ops);
                 self.gcp = gcp;
                 self.gcp_done_at = self.now + (ops * GCP_CLOCKS_PER_OP) as u64 * TU_CPU;
+                // Bus contention (schematic sheet "Synchronization and
+                // Arbitration"): a GCP access outside the frame buffer goes
+                // through the 80186's bus, so the arbiter holds the CPU
+                // (HOLD/HLDA) for it; frame-buffer accesses share the
+                // graphics bus with the CPU cycle by cycle (`mem_wait`).
+                self.stall += sys_ops * GCP_CLOCKS_PER_OP;
+                self.gcp_fb = fb_ops > 0;
             }
             0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
             // "-RHB IRST": GCP interrupt reset (the BIOS writes 0 here).
@@ -509,11 +529,34 @@ impl Default for Board {
 
 struct GcpBus<'a> {
     board: &'a mut Board,
+    /// GCP accesses on the graphics bus (frame buffer) and through the
+    /// 80186's bus (everything else: the arbiter asserts HOLD for those).
+    fb_ops: u32,
+    sys_ops: u32,
+}
+
+impl<'a> GcpBus<'a> {
+    fn new(board: &'a mut Board) -> Self {
+        GcpBus {
+            board,
+            fb_ops: 0,
+            sys_ops: 0,
+        }
+    }
+
+    fn count(&mut self, a: u32) {
+        if self.board.is_vram(a & 0xFFFFE) {
+            self.fb_ops += 1;
+        } else {
+            self.sys_ops += 1;
+        }
+    }
 }
 
 impl GcpMem for GcpBus<'_> {
     fn rd(&mut self, a: u32) -> u16 {
         let a = a & 0xFFFFF;
+        self.count(a);
         if a & 1 == 0 {
             self.board.mem_rd(a)
         } else {
@@ -524,6 +567,7 @@ impl GcpMem for GcpBus<'_> {
     }
     fn wr(&mut self, a: u32, v: u16) {
         let a = a & 0xFFFFF;
+        self.count(a);
         if a & 1 == 0 {
             self.board.mem_wr(a, 3, v);
         } else {
@@ -562,6 +606,27 @@ impl Bus for Board {
             eprintln!("OUT {port:04X}.{sel} <- {data:04X}");
         }
         self.io_wr(port, sel, data)
+    }
+
+    /// A CPU frame-buffer access while the GCP is running a command that
+    /// uses the frame buffer waits for the GCP's current cycle, and the GCP
+    /// finishes that much later.
+    fn mem_wait(&mut self, addr: u32) -> u32 {
+        if self.gcp_fb
+            && self.gcp.busy()
+            && self.now < self.gcp_done_at
+            && self.is_vram(addr & 0xFFFFE)
+        {
+            self.gcp_done_at += GCP_CLOCKS_PER_OP as u64 * TU_CPU;
+            self.gcp_fb_waits += 1;
+            GCP_CLOCKS_PER_OP
+        } else {
+            0
+        }
+    }
+
+    fn take_stall(&mut self) -> u32 {
+        std::mem::take(&mut self.stall)
     }
 
     /// TEST is the inverted GCP BUSY pin: WAIT holds until the GCP is done.
@@ -640,5 +705,70 @@ impl Pins for DacPins {
     }
     fn p2_write(&mut self, v: u8) {
         self.p2 = Some(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i186::bus::WORD;
+
+    /// Put a 32-pixel copy blit in VRAM's mailbox, reading from `src`.
+    fn setup_blit(b: &mut Board, src: u32) {
+        let be = |b: &mut Board, a: u32, v: u16| b.mem_wr(a, WORD, v.swap_bytes());
+        be(b, 0xBFD76, 0x0005);
+        be(b, 0xBFD78, 0x0000);
+        be(b, 0xBFD7A, 0xB900); // packet at 0xB9000 (VRAM)
+        let pkt = [
+            0x0100,
+            (src & 0xFFFF) as u16,
+            15,
+            0x0000,
+            15,
+            32,
+            1,
+            0,
+            0,
+            0xFFFF,
+            (src >> 4 & 0xF000) as u16,
+            0xBA00,
+            0xFFFF,
+            0,
+        ];
+        for (i, w) in pkt.iter().enumerate() {
+            be(b, 0xB9000 + 2 * i as u32, *w);
+        }
+    }
+
+    #[test]
+    fn gcp_holds_cpu_for_system_ram_accesses() {
+        let mut b = Board::new();
+        setup_blit(&mut b, 0x20000); // source in system RAM
+        b.io_wr(0x8300, WORD, 0);
+        // Two source words come through the 80186's bus: HOLD.
+        assert_eq!(b.take_stall(), 2 * GCP_CLOCKS_PER_OP);
+        assert!(b.gcp.busy());
+
+        let mut b = Board::new();
+        setup_blit(&mut b, 0xBB000); // source in VRAM
+        b.io_wr(0x8300, WORD, 0);
+        assert_eq!(b.take_stall(), 0);
+    }
+
+    #[test]
+    fn cpu_frame_buffer_access_waits_for_gcp() {
+        let mut b = Board::new();
+        setup_blit(&mut b, 0xBB000);
+        b.io_wr(0x8300, WORD, 0);
+        let done = b.gcp_done_at;
+        // System RAM is not shared: no wait.
+        assert_eq!(b.mem_wait(0x01000), 0);
+        // A frame-buffer access waits one GCP cycle and delays the GCP.
+        assert_eq!(b.mem_wait(0xB8000), GCP_CLOCKS_PER_OP);
+        assert_eq!(b.gcp_done_at, done + GCP_CLOCKS_PER_OP as u64 * TU_CPU);
+        // Once the GCP is done, no more waits.
+        b.sync(b.gcp_done_at);
+        assert!(!b.gcp.busy());
+        assert_eq!(b.mem_wait(0xB8000), 0);
     }
 }

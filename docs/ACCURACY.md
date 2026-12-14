@@ -126,13 +126,25 @@ interrupt reset). The GCP's INTR pin is "-RHB INTR" (10K pull-up); it goes to th
 GCP interrupt. The I/O map calls 8300-831E "RHB CHANNEL ATTN." The GCP's BUSY pin drives the 80186's
 TEST pin through an inverter, so the CPU runs on during a blit and the BIOS's WAIT instructions
 (before it rewrites the packet) stall until the GCP is idle. That is modelled: a command's memory
-effects happen when it is started (bus contention is not modelled), but its status bits and
-INTR come when its busy time is up (1 CPU clock per 16-bit operation, `GCP_CLOCKS_PER_OP`), and
+effects happen when it is started, but its status bits and INTR come when its busy time is up (1 CPU clock per 16-bit operation, `GCP_CLOCKS_PER_OP`), and
 WAIT holds until then. The FPGA core instead holds the CPU's I/O cycle for the whole blit, as this
 emulator did before. Effect: SAMPLE2 runs 2.7% more instructions in 2700 frames, SATURN 3.6%,
 AT.BAS runs 90 collision checks in 12,000 frames instead of 77, the DOS boot +1,797 instructions;
 Vyper's title-music tempo is unchanged (zero lag at 10-29 s). In SAMPLE2, 47 WAITs find the GCP
 busy, for up to 18,680 clocks each.
+
+Bus contention follows the "Synchronization and Arbitration" sheet: an arbiter (U24 latches and a
+PAL10H8, U23) grants the graphics bus cycle by cycle to the display read processor, the 80186 and
+the GCP, and when the GCP addresses anything outside the frame buffer ("RHB FB SEL" low) the PAL
+raises the 80186's HOLD and waits for HLDA. Modelled: each GCP access outside the frame buffer
+(system RAM, ROM, cartridges) costs the CPU one GCP cycle (charged when the command starts, not
+spread over it); each CPU data access to the frame buffer while a frame-buffer command runs waits
+one GCP cycle and pushes the GCP's completion back by as much. Not modelled: the PAL's priorities
+(its equations are not on the sheet), the HOLD/HLDA handshake time, the display's own fetches,
+and code fetches from the frame buffer. Effect on top of concurrency: the DOS boot -154
+instructions (2,242 CPU frame-buffer waits), SAMPLE2 -0.03% (279,071 waits), SATURN -0.5%
+(431,180 waits), AT.BAS 87 collision checks in 12,000 frames; Vyper's tempo unchanged. The
+headless summary line prints the wait count.
 
 SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
 transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.

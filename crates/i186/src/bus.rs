@@ -21,8 +21,9 @@ pub trait Bus {
     fn io_read(&mut self, port: u16, sel: ByteSel) -> u16;
     /// I/O write. Only the lanes in `sel` are valid.
     fn io_write(&mut self, port: u16, sel: ByteSel, data: u16);
-    /// Extra wait-state clocks for an access to `addr` (default: none).
-    fn mem_wait(&self, _addr: u32) -> u32 {
+    /// Extra wait-state clocks for a CPU data access to `addr`, called just
+    /// before it (default: none). May change bus-arbitration state.
+    fn mem_wait(&mut self, _addr: u32) -> u32 {
         0
     }
     /// Clocks the CPU was held off the bus during the last step by

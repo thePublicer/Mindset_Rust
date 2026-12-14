@@ -591,8 +591,8 @@ fn run() -> Result<(), String> {
     );
     let (y, g, r) = m.board.leds();
     eprintln!(
-        "LEDs: yellow={y} green={g} red={r}; GCP blits: {}",
-        m.board.gcp.blits
+        "LEDs: yellow={y} green={g} red={r}; GCP blits: {}, CPU frame-buffer waits: {}",
+        m.board.gcp.blits, m.board.gcp_fb_waits
     );
 
     if let (Some(w), Some(p)) = (wav, &args.wav) {
