@@ -8,6 +8,8 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [x] 80186 CPU + PCB, MCS-48/UPI-41 core, memory/I/O map, VDP, GCP, i8272A FDC, I/O trap
 - [x] M1001 v1.7 and Mindset II v2.10 POST, MS-DOS 2.11 boot, Odesta Chess copy protection
 - [x] Keyboard matrix input (typing at the DOS prompt)
+- [x] RS-232 module (Slot 1, 0x80C0): INS8250 port with loopback plug and TCP bridge;
+      DOS `AUX` verified both ways
 - [x] Audio: DACs + RTL filter chain, live output (cpal), `--wav`, stereo module, RTL sound
       tests ported (`crates/mindset/tests/sound.rs`)
 - [x] Cartridge NVRAM (pure + 4 KB hybrid, save files), split LO/HI EPROM loading; Hard Disk
@@ -22,8 +24,6 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 
 - [ ] **SASI timing**: commands complete instantly (as in the FPGA core); a real Xebec has
       seek/rotation delays and the cart's ~24 s cold-boot drive scan.
-- [ ] **RS-232 module** (Slot 1, 0x80C0): INS8250 port, loopback and TCP bridge like the
-      MiSTer simulator.
 - [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.

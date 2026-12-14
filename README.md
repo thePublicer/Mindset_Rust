@@ -22,7 +22,7 @@ follows MAME's `mindset.cpp`.
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
-| RS-232 | Not yet | Slot 1 reads as empty |
+| RS-232 | Working | Slot 1 INS8250 module (`--rs232`): BIOS detects it, DOS `AUX` sends and receives over a TCP bridge or a loopback plug |
 
 Verified headless: M1001 v1.7 and Mindset II v2.10 POST, the animated logo, MS-DOS 2.11 to
 the prompt from floppy and from hard disk, Odesta Chess 7.0 (copy-protected) to its board
@@ -68,6 +68,10 @@ has it built in):
 
 The image is written back on exit if it changed (`--hd-readonly` to prevent that). A blank
 20 MB disk: `truncate -s 21307392 c.hdv`.
+
+RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),
+so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);
+`--rs232 loopback` fits a loopback plug, `--rs232 none` the bare module.
 
 Headless runs can type and use the joystick: `--type '1800:dir\n'` types `dir` and Return from frame 1800,
 `--joy 2800:L1` holds left + button 1 from frame 2800 (`--joy 3000:` releases).

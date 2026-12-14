@@ -101,6 +101,7 @@ pub fn run(
     scale: usize,
     frames: Option<u64>,
     pad_log: bool,
+    mut bridge: Option<&mut crate::serial::TcpBridge>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
@@ -158,6 +159,9 @@ pub fn run(
                 eprintln!("frame {n}: joystick {j:06b} (B2 B1 R L D U)");
             }
             m.board.keys.joystick = j;
+        }
+        if let Some(b) = &mut bridge {
+            b.pump(&mut m.board.rs232);
         }
 
         m.run_frame();

@@ -11,6 +11,7 @@ use mindset::{Config, Machine, Model, RomSet, Rtc};
 
 #[cfg(feature = "gamepad")]
 mod gamepad;
+mod serial;
 #[cfg(feature = "audio")]
 mod sound;
 mod wav;
@@ -46,6 +47,10 @@ Machine:
                         <=12 MB 306x4x17, <=30 MB 612x4x17, else 841x8x17).
                         Written back on exit if changed
   --hd-readonly         Mount the hard disk write-protected
+  --rs232 <link>        Fit the Slot 1 RS-232 module (INS8250 UART) with: none
+                        (nothing plugged in), loopback (TXD->RXD, RTS->CTS,
+                        DTR->DSR plug) or tcp:<port> (server on 127.0.0.1)
+  --rs232-baud <n>      Baud rate of the TCP end, 8N1 (default 9600)
 
 Run mode:
   --headless            No window
@@ -65,6 +70,7 @@ Debug:
   --io-log              Log every I/O access
   --gcp-log             Log GCP blits
   --pad-log             Print every gamepad -> joystick change (window)
+  --rs232-log           Print bytes passing through the RS-232 TCP bridge
 ";
 
 #[derive(Default)]
@@ -91,6 +97,9 @@ struct Args {
     save_disks: bool,
     hd: Option<PathBuf>,
     hd_readonly: bool,
+    rs232: Option<String>,
+    rs232_baud: u32,
+    rs232_log: bool,
     headless: bool,
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
@@ -118,6 +127,9 @@ fn parse_args() -> Result<Args, String> {
         save_disks: false,
         hd: None,
         hd_readonly: false,
+        rs232: None,
+        rs232_baud: 9600,
+        rs232_log: false,
         headless: false,
         frames: None,
         screenshot: None,
@@ -156,6 +168,15 @@ fn parse_args() -> Result<Args, String> {
             "--save-disks" => a.save_disks = true,
             "--hd" => a.hd = Some(val("--hd")?.into()),
             "--hd-readonly" => a.hd_readonly = true,
+            "--rs232" => a.rs232 = Some(val("--rs232")?),
+            "--rs232-baud" => {
+                a.rs232_baud = val("--rs232-baud")?
+                    .parse()
+                    .ok()
+                    .filter(|&b| b > 0)
+                    .ok_or("--rs232-baud: expected a positive number")?
+            }
+            "--rs232-log" => a.rs232_log = true,
             "--headless" => a.headless = true,
             "--frames" => {
                 a.frames = Some(
@@ -345,6 +366,36 @@ fn run() -> Result<(), String> {
         );
         m.board.sasi.disk = Some(hd);
     }
+    let mut bridge = None;
+    if let Some(l) = &args.rs232 {
+        use mindset::rs232::Link;
+        let u = &mut m.board.rs232;
+        u.enabled = true;
+        u.set_host_baud(args.rs232_baud);
+        u.link = match l.as_str() {
+            "none" => Link::None,
+            "loopback" => Link::Loopback,
+            t if t.starts_with("tcp:") => {
+                let port: u16 = t[4..]
+                    .parse()
+                    .map_err(|_| format!("--rs232 {t}: bad port"))?;
+                bridge = Some(
+                    serial::TcpBridge::open(port, args.rs232_log)
+                        .map_err(|e| format!("--rs232 {t}: {e}"))?,
+                );
+                eprintln!(
+                    "RS-232: listening on 127.0.0.1:{port} ({} baud 8N1)",
+                    args.rs232_baud
+                );
+                Link::Host
+            }
+            t => {
+                return Err(format!(
+                    "--rs232 {t}: expected none, loopback or tcp:<port>"
+                ))
+            }
+        };
+    }
     eprintln!(
         "Mindset {}: {} KB RAM, {} KB VRAM, {} KB BIOS",
         if m.board.bios_64k {
@@ -402,6 +453,9 @@ fn run() -> Result<(), String> {
                 m.board.keys.joystick = *j;
             }
             typer.frame(&mut m.board.keys);
+            if let Some(b) = &mut bridge {
+                b.pump(&mut m.board.rs232);
+            }
             m.run_frame();
             let s = m.board.audio.take_samples();
             if let Some(w) = &mut wav {
@@ -415,6 +469,7 @@ fn run() -> Result<(), String> {
             args.scale,
             args.frames,
             args.pad_log,
+            bridge.as_mut(),
             #[cfg(feature = "audio")]
             sound.as_ref(),
             &mut wav,

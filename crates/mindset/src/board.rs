@@ -12,6 +12,7 @@ use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
 use crate::iotrap::IoTrap;
 use crate::keyboard::KeyMatrix;
+use crate::rs232::Rs232;
 use crate::sasi::Sasi;
 use crate::timing::*;
 use crate::vdp::Vdp;
@@ -51,6 +52,8 @@ pub struct Board {
     pub carts: [Cart; 2],
     /// Slot 2 SASI hard disk module (fitted when a disk is mounted).
     pub sasi: Sasi,
+    /// Slot 1 RS-232 module (fitted when `rs232.enabled`).
+    pub rs232: Rs232,
 
     pub vdp: Vdp,
     pub gcp: Gcp,
@@ -109,6 +112,7 @@ impl Board {
             bios: vec![0xFF; 64 * 1024],
             carts: [Cart::new(0x10000), Cart::new(0x8000)],
             sasi: Sasi::new(),
+            rs232: Rs232::default(),
             vdp: Vdp::new(),
             gcp: Gcp::default(),
             iotrap: IoTrap::new(),
@@ -145,6 +149,7 @@ impl Board {
         self.nv_restored = false;
         self.audio.reset();
         self.sasi.reset();
+        self.rs232.reset(self.now);
         self.sys_t = self.now;
         self.snd_t = self.now;
         self.stereo_t = self.now;
@@ -158,7 +163,7 @@ impl Board {
     /// External interrupt pins INT0..INT3 of the 80186.
     pub fn int_lines(&self) -> [bool; 4] {
         [
-            self.fdc.int || self.iotrap.int,
+            self.fdc.int || self.iotrap.int || self.rs232.irq(),
             self.vdp.irq_vblank(),
             self.vdp.irq_scanline(),
             self.sys.p2_pins() & 0x80 == 0,
@@ -190,6 +195,7 @@ impl Board {
         self.audio.stereo_en = self.stereo_en;
         self.audio.run_until(t);
         self.fdc.run_until(t);
+        self.rs232.run_until(t);
         while self.next_line <= t {
             if self.vdp.end_line(&self.vram, self.vram_128k) {
                 self.new_frame = true;
@@ -400,7 +406,17 @@ impl Board {
                     self.stereo.host_read(a0) as u16
                 }
             }
-            0x80C0..=0x80FF => 0, // RS-232 module: not fitted
+            0x80C0..=0x80FF => {
+                // Like the SASI slot: {0x00, data} on any lane, only a
+                // low-lane read strobes the UART.
+                let id = self.module_id_mode();
+                let reg = (port >> 1) as u8;
+                if lo {
+                    self.rs232.read(self.now, reg, id) as u16
+                } else {
+                    self.rs232.peek(reg, id) as u16
+                }
+            }
             0x8100..=0x813F => {
                 // The slot drives {0x00, data} for any lane; only a
                 // low-lane read strobes the controller.
@@ -438,6 +454,10 @@ impl Board {
                 if self.stereo_en && !self.module_id_mode() {
                     self.stereo.host_write(a0, b);
                 }
+            }
+            0x80C0..=0x80FF if lo => {
+                let id = self.module_id_mode();
+                self.rs232.write(self.now, (port >> 1) as u8, b, id);
             }
             0x8100..=0x813F if lo => {
                 let id = self.module_id_mode();

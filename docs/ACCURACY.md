@@ -49,7 +49,9 @@ the FPGA core's reconstruction, not a measured response.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
-6. RS-232 is not implemented. SASI commands complete instantly, with no seek, rotation or
+6. The RS-232 UART is clocked like the RTL (1.5 MHz, baud x16 state machines), but modem
+   status changes are sampled on register accesses and baud ticks rather than every clock,
+   and the TCP bridge exchanges bytes once per frame. SASI commands complete instantly, with no seek, rotation or
    controller overhead (the FPGA core does the same).
 7. Audio has only been checked against the RTL tests and the DOS beep; there is no recording
    of real hardware to compare against.
