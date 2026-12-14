@@ -19,7 +19,7 @@ follows MAME's `mindset.cpp`.
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
-| Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads via gilrs: D-pad (buttons or hat), left stick, A/X = B1, B/Y = B2, all connected pads merged; not yet tried with a physical pad |
+| Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, e.g. Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
 | RS-232 | Not yet | Slot 1 reads as empty |
@@ -83,7 +83,7 @@ System Configuration key and F12 resets.
 | `crates/i186` | 80186 chip: CPU core + Peripheral Control Block, `Bus` trait |
 | `crates/mcs48` | MCS-48 / UPI-41A microcontroller core |
 | `crates/mindset` | Board: memory/I/O decode, cartridges, SASI, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
-| `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, gilrs gamepad, WAV writer |
+| `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, gamepads (GameController / gilrs), WAV writer |
 
 See `docs/ACCURACY.md` for the timing model and known gaps, and `docs/todo.md` for what is left.
 

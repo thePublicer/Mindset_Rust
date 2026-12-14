@@ -64,6 +64,7 @@ Debug:
   --trace-from <frame>  Start the instruction log at this frame (headless)
   --io-log              Log every I/O access
   --gcp-log             Log GCP blits
+  --pad-log             Print every gamepad -> joystick change (window)
 ";
 
 #[derive(Default)]
@@ -102,6 +103,7 @@ struct Args {
     trace_from: Option<u64>,
     io_log: bool,
     gcp_log: bool,
+    pad_log: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -128,6 +130,7 @@ fn parse_args() -> Result<Args, String> {
         trace_from: None,
         io_log: false,
         gcp_log: false,
+        pad_log: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -208,6 +211,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--io-log" => a.io_log = true,
             "--gcp-log" => a.gcp_log = true,
+            "--pad-log" => a.pad_log = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -410,6 +414,7 @@ fn run() -> Result<(), String> {
             &mut m,
             args.scale,
             args.frames,
+            args.pad_log,
             #[cfg(feature = "audio")]
             sound.as_ref(),
             &mut wav,

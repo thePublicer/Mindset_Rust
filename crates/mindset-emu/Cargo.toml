@@ -13,7 +13,12 @@ path = "src/main.rs"
 default = ["window", "audio", "gamepad"]
 window = ["dep:minifb"]
 audio = ["dep:cpal"]
-gamepad = ["window", "dep:gilrs"]
+gamepad = [
+    "window",
+    "dep:gilrs",
+    "dep:objc2-foundation",
+    "dep:objc2-game-controller",
+]
 
 [dependencies]
 mindset = { path = "../mindset" }
@@ -21,4 +26,23 @@ png = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 minifb = { version = "0.27", optional = true }
 cpal = { version = "0.15", optional = true }
+
+# Gamepads: Apple's GameController framework on macOS (it decodes the
+# Switch Pro Controller correctly, which IOKit-based gilrs does not),
+# gilrs elsewhere.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", optional = true, features = ["NSArray", "NSDate", "NSRunLoop", "NSString"] }
+objc2-game-controller = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "GCController",
+    "GCControllerAxisInput",
+    "GCControllerButtonInput",
+    "GCControllerDirectionPad",
+    "GCControllerElement",
+    "GCDevice",
+    "GCExtendedGamepad",
+    "GCPhysicalInputProfile",
+] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 gilrs = { version = "0.11", optional = true }

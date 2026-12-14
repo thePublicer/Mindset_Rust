@@ -100,6 +100,7 @@ pub fn run(
     m: &mut Machine,
     scale: usize,
     frames: Option<u64>,
+    pad_log: bool,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
@@ -152,7 +153,11 @@ pub fn run(
         held = now_held;
         #[cfg(feature = "gamepad")]
         if let Some(p) = &mut pads {
-            m.board.keys.joystick = p.poll();
+            let j = p.poll();
+            if pad_log && j != m.board.keys.joystick {
+                eprintln!("frame {n}: joystick {j:06b} (B2 B1 R L D U)");
+            }
+            m.board.keys.joystick = j;
         }
 
         m.run_frame();

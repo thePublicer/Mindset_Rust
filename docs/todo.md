@@ -27,8 +27,9 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.
 - [ ] **Mouse** host input (the matrix decodes it; the window does not feed it yet).
-- [ ] **Physical gamepad**: the joystick path is verified with `--joy`, but the gilrs mapping
-      has not been tried with a real pad.
+- [ ] **Gamepad play-test**: the Switch Pro Controller reads cleanly through GameController
+      on macOS (no input when idle); still to play Vyper with it, and to try gilrs pads on
+      Linux/Windows.
 
 ## Accuracy
 
