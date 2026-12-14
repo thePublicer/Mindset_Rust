@@ -18,7 +18,7 @@ follows MAME's `mindset.cpp`.
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, 300 RPM rotation (sector latency, index-to-index search and format), SPECIFY step rate, head load/unload and settle, 500 ms motor spin-up, overrun errors (IMD disks writable in memory), Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
-| Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
+| Keyboard input | Working | Matrix (no diodes: rectangles ghost, `--no-ghosting` to turn off) + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
 | Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; `--mouse-port a|b` picks the controller port (default B; tschak909's MOUSE.EXE reads A); click the window to capture the pointer (Ctrl+Shift+G releases; macOS, Windows and Linux/X11); capture and release play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |

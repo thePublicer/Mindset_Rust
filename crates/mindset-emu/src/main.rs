@@ -90,6 +90,9 @@ Debug:
   --mouse-port a|b      Controller port the mouse is in (default b; the joystick
                         is in the other). Programs that read only mouse A (INT EEh
                         AH=1Fh BX/CX, e.g. tschak909's MOUSE.EXE) need a
+  --no-ghosting         Keyboard matrix with a diode per key (default: none, so a
+                        key making a rectangle with two held ones ghosts the
+                        fourth, and the keyboard firmware ignores it)
   --mouse-grab          Capture the mouse pointer at startup (window; otherwise click
                         the window to capture it, Ctrl+Shift+G to release; macOS and
                         Windows, elsewhere the pointer is followed while over the window)
@@ -125,6 +128,7 @@ struct Args {
     rs232: Option<String>,
     rtc: Option<String>,
     mouse_on_a: bool,
+    no_ghosting: bool,
     rs232_baud: u32,
     rs232_log: bool,
     headless: bool,
@@ -160,6 +164,7 @@ fn parse_args() -> Result<Args, String> {
         rs232: None,
         rtc: None,
         mouse_on_a: false,
+        no_ghosting: false,
         rs232_baud: 9600,
         rs232_log: false,
         headless: false,
@@ -187,6 +192,7 @@ fn parse_args() -> Result<Args, String> {
             "--m1001" => a.model = Model::M1001,
             "--mindset2" => a.model = Model::Mindset2,
             "--stereo" => a.stereo = true,
+            "--no-ghosting" => a.no_ghosting = true,
             "--nvram" => a.nvram = Some(val("--nvram")?.into()),
             "--cart1" | "--cart2" => a.cart[slot(&arg)].rom = Some(val(&arg)?.into()),
             "--cart1-lo" | "--cart2-lo" => a.cart[slot(&arg)].lo = Some(val(&arg)?.into()),
@@ -395,6 +401,7 @@ fn run() -> Result<(), String> {
     };
     m.board.rtc = Some(rtc);
     m.board.keys.mouse_on_a = args.mouse_on_a;
+    m.board.keys.ghosting = !args.no_ghosting;
     if let Some(p) = &args.nvram {
         if let Ok(d) = std::fs::read(p) {
             if d.len() >= 32 {

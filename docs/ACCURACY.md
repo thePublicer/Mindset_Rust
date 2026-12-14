@@ -48,6 +48,21 @@ only delay a key by one pass) and host key changes between frames (the window an
 apply them at frame starts; the frame and the scan drift against each other, so the delay
 still varies over the 12 ms the way a real keypress's does).
 
+## Keyboard ghosting
+
+The matrix is modelled without diodes (the RTL and MAME read each row on its own): a held key
+connects its row and column even when they are not selected, so the third key of a rectangle
+(A, S and W held: rows 6 and 4, columns 2 and 3) also pulls the fourth (E) low, and chains
+of held keys reach further. The evidence is the keyboard firmware itself: when a pass shows a
+rectangle it ignores the new key (and its release), since it cannot tell the real key from
+the ghost; two keys pressed at once, or a third key that makes no rectangle, are sent
+normally. A matrix with a diode per key would not need that. Tech Time Traveller's video
+("Accelerated graphics in 1984! The Mindset", ~32:20) shows the keyboard's controller board
+(the 8749 labelled "KB V3.0", 4503 buffers) but not the switch board, so the diodes
+themselves are not confirmed. The mouse and joystick buffers are combined with the key
+columns as before (not through the ghost paths). `--no-ghosting` gives the RTL's
+behaviour; `crates/mindset/tests/keyboard.rs` checks the firmware's rejection.
+
 ## Where this is more precise than the FPGA core
 
 - CPU instruction timing uses the 80186 data-sheet clock counts plus a bus interface unit

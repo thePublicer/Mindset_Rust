@@ -134,6 +134,11 @@ pub struct KeyMatrix {
     /// The mouse is in port A and the joystick in port B (default: the
     /// joystick in A, the mouse in B).
     pub mouse_on_a: bool,
+    /// The matrix has no diodes: pressed keys also connect rows and columns
+    /// that are not selected, so the third key of a rectangle makes the
+    /// fourth read as pressed (the keyboard firmware then ignores the new
+    /// key). On by default; the RTL and MAME have diodes.
+    pub ghosting: bool,
 }
 
 impl Default for KeyMatrix {
@@ -146,6 +151,7 @@ impl Default for KeyMatrix {
             mouse_right: false,
             joystick: 0,
             mouse_on_a: false,
+            ghosting: true,
         }
     }
 }
@@ -174,12 +180,7 @@ impl KeyMatrix {
     /// 9-bit scan result for select word {p2, p1}.
     pub fn scan(&self, p1: u8, p2: u8) -> u16 {
         let src = (p2 as u16) << 8 | p1 as u16;
-        let mut res = 0x1FFu16;
-        for (i, row) in self.rows.iter().enumerate() {
-            if src & (1 << i) == 0 {
-                res &= row;
-            }
-        }
+        let mut res = !self.key_columns(src) & 0x1FF;
         let (mouse_sel, joy_sel) = self.port_selects(src);
         if mouse_sel {
             let cnt = if src & (1 << 12) != 0 {
@@ -202,6 +203,32 @@ impl KeyMatrix {
             res &= 0x1C0 | (!(self.joystick as u16) & 0x3F);
         }
         res
+    }
+
+    /// Column lines (bit set = pulled low) that select word `src` pulls
+    /// down through the pressed keys.
+    fn key_columns(&self, src: u16) -> u16 {
+        let pressed = |i: usize| !self.rows[i] & 0x1FF;
+        let mut rows = !src & 0x7FF;
+        let mut cols = 0u16;
+        loop {
+            for i in 0..11 {
+                if rows & (1 << i) != 0 {
+                    cols |= pressed(i);
+                }
+            }
+            if !self.ghosting {
+                return cols;
+            }
+            // A pressed key on a low column pulls its own row low too.
+            let more = (0..11)
+                .filter(|&i| pressed(i) & cols != 0)
+                .fold(rows, |r, i| r | 1 << i);
+            if more == rows {
+                return cols;
+            }
+            rows = more;
+        }
     }
 
     /// Whether select word `src` reads the (mouse, joystick).
@@ -368,6 +395,36 @@ mod tests {
         // Reading port A's nibble now clears the mouse counter.
         m.bus_read(a_x_lo as u8, (a_x_lo >> 8) as u8);
         assert_eq!(m.mouse_x, 0);
+    }
+
+    #[test]
+    fn ghosting_completes_rectangles() {
+        let row = |m: &KeyMatrix, r: u8| {
+            let sel = !(1u16 << r);
+            m.scan(sel as u8, (sel >> 8) as u8)
+        };
+        let mut m = KeyMatrix::default();
+        // A (6,2), S (6,3) and W (4,2) held: row 4 also reads E (4,3).
+        for k in [keys::A, keys::S, keys::W] {
+            m.set(k, true);
+        }
+        assert_eq!(row(&m, 4), 0x1FF & !(1 << 2 | 1 << 3));
+        // Chains go further: L (7,3) puts row 7 on column 3, so K (7,1)
+        // shows on row 4 as well.
+        m.set(keys::L, true);
+        m.set(keys::K, true);
+        assert_eq!(row(&m, 4), 0x1FF & !(1 << 1 | 1 << 2 | 1 << 3));
+        // Not selecting anything reads nothing.
+        assert_eq!(m.scan(0xFF, 0xFF), 0x1FF);
+        // With diodes each row reads only its own keys.
+        m.ghosting = false;
+        assert_eq!(row(&m, 4), 0x1FF & !(1 << 2));
+        // Keys that make no rectangle never ghost.
+        let mut m = KeyMatrix::default();
+        for k in [keys::A, keys::S, keys::N] {
+            m.set(k, true);
+        }
+        assert_eq!(row(&m, 9), 0x1FF & !1);
     }
 
     #[test]

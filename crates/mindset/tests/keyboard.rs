@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use mindset::keyboard::keys;
+use mindset::keyboard::{keys, Key};
 use mindset::timing::TU_PER_SEC;
 use mindset::{Config, Machine, RomSet};
 
@@ -124,4 +124,61 @@ fn key_is_sent_after_one_scan() {
         let total = ms(first_tx - at);
         assert!(total < 12.1 + 2.3, "{what}: {total:.3} ms to send");
     }
+}
+
+/// Key events the keyboard MCU sends while `seq` (ms, key, down) plays out
+/// over one second: bursts of serial edges more than 3 ms apart.
+fn events(m: &mut Machine, seq: &[(u64, Key, bool)]) -> Vec<f64> {
+    let t0 = m.now();
+    let mut p2 = m.board.kbd.p2;
+    let mut i = 0;
+    let mut bursts = Vec::new();
+    let mut last = f64::MIN;
+    while m.now() - t0 < TU_PER_SEC {
+        while i < seq.len() && ms(m.now() - t0) >= seq[i].0 as f64 {
+            m.board.keys.set(seq[i].1, seq[i].2);
+            i += 1;
+        }
+        m.step();
+        let q2 = m.board.kbd.p2;
+        if (q2 ^ p2) & 0x40 != 0 {
+            let t = ms(m.now() - t0);
+            if t - last > 3.0 {
+                bursts.push(t);
+            }
+            last = t;
+        }
+        p2 = q2;
+    }
+    bursts
+}
+
+/// The firmware ignores a key that completes a rectangle with two held
+/// keys (it cannot tell the real key from the ghost), which is why the
+/// matrix is modelled without diodes.
+#[test]
+fn firmware_ignores_ghosting_key() {
+    use keys::{A, N, S, W};
+    let hold = |third| {
+        [
+            (50, A, true),
+            (150, S, true),
+            (250, third, true),
+            (450, third, false),
+            (550, S, false),
+            (650, A, false),
+        ]
+    };
+    let Some(mut m) = booted() else { return };
+    // W makes a rectangle with A and S (ghosting E): only A and S are sent.
+    let ev = events(&mut m, &hold(W));
+    assert_eq!(ev.len(), 4, "A, S, W held: {ev:?}");
+    assert!(ev.iter().all(|&t| !(250.0..550.0).contains(&t)), "{ev:?}");
+    // N makes none: all six presses and releases are sent.
+    let ev = events(&mut m, &hold(N));
+    assert_eq!(ev.len(), 6, "A, S, N held: {ev:?}");
+    // With a diode per key, W is sent too.
+    m.board.keys.ghosting = false;
+    let ev = events(&mut m, &hold(W));
+    assert_eq!(ev.len(), 6, "A, S, W held, diodes: {ev:?}");
 }
