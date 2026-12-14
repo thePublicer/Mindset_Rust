@@ -239,6 +239,9 @@ pub struct Cpu {
     queue: u32,
     /// Clocks already spent on a prefetch bus cycle in progress.
     partial: u32,
+    /// Bus clocks a DMA transfer took at the start of this step, which
+    /// the execution unit overlaps with its own work (prefetch model).
+    pub(crate) dma_bus: u32,
 }
 
 impl Default for Cpu {
@@ -266,6 +269,7 @@ impl Cpu {
             prefetch_model: true,
             queue: 0,
             partial: 0,
+            dma_bus: 0,
         };
         c.reset();
         c
@@ -280,6 +284,7 @@ impl Cpu {
         self.inhibit = false;
         self.rep_active = false;
         self.queue = 0;
+        self.dma_bus = 0;
         self.partial = 0;
     }
 
@@ -691,7 +696,8 @@ impl Cpu {
                 self.halted = false;
                 self.rep_active = false;
                 self.interrupt(&mut s, vec);
-                let c = IRQ_CLOCKS + s.extra;
+                // The acknowledge needs the bus: it follows any DMA.
+                let c = IRQ_CLOCKS + s.extra + std::mem::take(&mut self.dma_bus);
                 self.flush();
                 return c;
             }
@@ -745,9 +751,19 @@ impl Cpu {
     /// immediate bytes may still arrive in bus clocks the instruction
     /// leaves idle, and the EU waits at the end for any that did not.
     /// Leftover idle clocks refill the queue.
+    ///
+    /// A DMA transfer (`dma_bus` clocks) takes the bus first: the EU runs
+    /// on from the queue, the transfer uses the instruction's idle bus
+    /// clocks, and the EU waits only for what does not fit (or, with too
+    /// few bytes queued to start, for the whole transfer).
     fn biu(&mut self, used: u32, clocks: u32, bus: u32) -> u32 {
         let mut stall = 0;
+        let mut dma = std::mem::take(&mut self.dma_bus);
         let head = used.min(2);
+        if self.queue < head && dma > 0 {
+            stall += dma;
+            dma = 0;
+        }
         while self.queue < head {
             stall += 4 - self.partial;
             self.partial = 0;
@@ -756,6 +772,12 @@ impl Cpu {
         self.queue -= head;
         let mut idle = clocks.saturating_sub(4 * bus) + self.partial;
         self.partial = 0;
+        if dma > idle {
+            stall += dma - idle;
+            idle = 0;
+        } else {
+            idle -= dma;
+        }
         let mut tail = used - head;
         while tail > 0 {
             if self.queue == 0 {
@@ -2038,6 +2060,33 @@ mod tests {
         assert!(on[4..].chunks(2).all(|p| p[1] == 4), "{on:?}");
         let on = step_clocks(&[0x90; 64], 64, true);
         assert!(on[8..].iter().all(|&c| c == 3), "{on:?}");
+    }
+
+    #[test]
+    fn dma_overlaps_execution() {
+        // mul cx (26 clocks, no bus cycles) after a full queue: an 8-clock
+        // DMA transfer fits in its idle bus time; a 40-clock one does not.
+        let run = |dma: u32| {
+            let mut ram = Ram {
+                mem: vec![0; 0x100000],
+                io: vec![],
+            };
+            let code = [0xF7, 0xE1].repeat(16);
+            ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            let mut chip = I186::new();
+            chip.cpu.sregs = [0, 0x0100, 0, 0];
+            chip.cpu.ip = 0;
+            for _ in 0..8 {
+                chip.step(&mut ram);
+            }
+            chip.cpu.dma_bus = dma;
+            chip.step(&mut ram)
+        };
+        let base = run(0);
+        assert_eq!(run(8), base);
+        // The queue still had to be refilled: the idle time went to DMA.
+        assert!(run(40) > base);
+        assert!(run(40) < base + 40);
     }
 
     #[test]

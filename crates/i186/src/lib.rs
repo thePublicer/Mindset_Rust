@@ -48,11 +48,17 @@ impl I186 {
     /// acknowledge, or one instruction. Returns the CPU clocks consumed;
     /// the PCB timers have already been advanced by that many clocks.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        // DMA has priority over the execution unit for the bus.
-        let cycles = if let Some(c) = self.pcb.dma_step(bus) {
-            c
-        } else {
-            self.cpu.step(bus, &mut self.pcb)
+        // DMA has priority over the execution unit for the bus. With the
+        // prefetch model the EU runs on from its queue meanwhile (`biu`
+        // overlaps the transfer with the next instruction); without it a
+        // transfer stops the CPU.
+        let cycles = match self.pcb.dma_step(bus) {
+            Some(c) if self.cpu.prefetch_model && !self.cpu.halted => {
+                self.cpu.dma_bus += c;
+                self.cpu.step(bus, &mut self.pcb)
+            }
+            Some(c) => c,
+            None => self.cpu.step(bus, &mut self.pcb),
         } + bus.take_stall();
         self.pcb.tick(cycles);
         self.clocks += cycles as u64;

@@ -56,7 +56,7 @@ the FPGA core's reconstruction, not a measured response.
    and the TCP bridge exchanges bytes once per frame. SASI commands complete instantly, with no seek, rotation or
    controller overhead (the FPGA core does the same).
 7. CPU speed is checked against one recording only: Vyper's loop-timed title music against
-   `vyper-good-2.wav` (an analog capture, apparently of real hardware) is now within ~1.5%
+   `vyper-good-2.wav` (an analog capture, apparently of real hardware) is now within ~0.25%
    (see "Vyper audio" below). More reference recordings or cycle counts would pin it down.
 8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
    driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
@@ -185,6 +185,29 @@ on the Mindset II with `--hd-type 0`; with type 2 the Mindset II translates CHS 
 loads DOS from the wrong sectors (LBA 142 instead of 74) and hangs. On a cold boot the
 Mindset II also waits up to 20 s for a second drive (unit 1) before its "Press any key" prompt.
 
+## DRAM refresh
+
+Nothing on the CPU board refreshes DRAM by itself: the frame-buffer control sheet starts a RAS
+cycle only for a display read-processor, GCP or 80186 bus cycle, and the 32 KB system RAM's
+address mux switches to the graphics bus on "+RP BGT", so the display's fetches refresh those
+rows as a side effect. The rest of system RAM is refreshed by software: the BIOS leaves 80186 DMA
+channel 0 running as a refresh channel (control F7B3h: word transfers, memory to memory, source
+incrementing through RAM, destination fixed at FFFFEh in the ROM, high priority, requested by
+timer 2), with timer 2 counting to 23 at CLKOUT/4: one transfer every 15.3 us (65.2 kHz, 256 rows
+in 3.9 ms). The chip selects are set to 0 wait states (UMCS E03Ch, LMCS 3FFCh).
+
+Each transfer is two 4-clock bus cycles, as before. What changed: the 80186's execution unit runs
+on from its prefetch queue while DMA holds the bus, so a transfer now goes into the bus model
+(`Cpu::biu`) instead of stopping the CPU. It takes the next instruction's idle bus clocks (which
+then do not refill the queue), and the CPU waits only for what does not fit, or for the whole
+transfer if too few code bytes are queued to start. An interrupt acknowledge waits for it. This
+covers every DMA transfer (the floppy's too). Without the prefetch model a transfer still stops
+the CPU. Refresh used to cost 8 of every 92 clocks (8.7%); now most of it is hidden. Effect: the
+DOS boot +3.4% instructions (14,045,250), SAMPLE2 +1.3%, SATURN +1.9%, both drawing correctly;
+AT.BAS 80 collision checks in 12,000 frames; Vyper's title-music tempo against the real-hardware
+recording moved from 0.985x to 1.000x. The display's own refresh of the 32 KB system RAM costs
+nothing extra beyond its fetches (already modelled).
+
 ## Vyper audio comparison
 
 Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper-good-2.wav`
@@ -194,11 +217,13 @@ Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper
 |---|---|---|---|
 | Pitch (low voice) | 243.1 / 306.5 / 324.4 Hz | 242.8 / 305.9 / 323.8 Hz | 242.8 / 305.9 / 323.7 Hz |
 | Long note | 0.60 s | 0.57 s (0.61 s with prefetch model) | 0.53 s |
-| Tempo vs reference | 1.00 | 1.07x (0.985x with prefetch model) | 1.13x |
+| Tempo vs reference | 1.00 | 1.07x (0.985x with prefetch model, 1.000x with DMA overlap) | 1.13x |
 | RMS | 3334 (capture gain) | 6581 | 6607 |
 
 Slowing the emulated CPU by 7% makes the tempo match, while the GCP blit cost has no effect,
 so the tempo depends on instruction timing. The prefetch-queue model (no tuning constants: the
-80186's 6-byte queue and 4-clock bus cycle) brings it to within ~1.5%. The spectrum matches the FPGA sim within ~1 dB up to
+80186's 6-byte queue and 4-clock bus cycle) brings it to within ~1.5%, and overlapping the DRAM
+refresh DMA with execution (see "DRAM refresh") to 1.000x (best time-stretch match of the 8-31 s
+envelope against the reference, 0.25% steps; correlation 0.60 -> 0.68). The spectrum matches the FPGA sim within ~1 dB up to
 16 kHz. The reference is darker above 1 kHz and its channels differ by 2.7% in gain, so it went
 through an analog path (the board's real output stage and the capture) that neither core models.
