@@ -294,8 +294,14 @@ on from its prefetch queue while DMA holds the bus, so a transfer now goes into 
 (`Cpu::biu`) instead of stopping the CPU. It takes the next instruction's idle bus clocks (which
 then do not refill the queue), and the CPU waits only for what does not fit, or for the whole
 transfer if too few code bytes are queued to start. An interrupt acknowledge waits for it. This
-covers every DMA transfer (the floppy's too). Without the prefetch model a transfer still stops
-the CPU. Refresh used to cost 8 of every 92 clocks (8.7%); now most of it is hidden. Effect: the
+covers isolated transfers only (the refresh, one floppy byte at a time): while a channel keeps
+requesting after a transfer, DMA keeps the bus and the CPU's next bus cycle waits for the burst to
+end, so the CPU does not run (as before). Overlapping bursts too broke hard-disk boot: the Hard
+Disk BIOS cart's PC-port accesses go through the I/O trap, whose 2-word FIFO record DMA channel 1
+drains, and the CPU's next instruction (often another trapped access) landed between the two
+words, so the cart retried forever at the MINDSET logo. Without the prefetch model a transfer
+still stops the CPU. With bursts held: the DOS boot 14,002,409 instructions, SAMPLE2 22,527,533,
+SATURN 33,966,168; Vyper tempo 1.000x. Refresh used to cost 8 of every 92 clocks (8.7%); now most of it is hidden. Effect: the
 DOS boot +3.4% instructions (14,045,250), SAMPLE2 +1.3%, SATURN +1.9%, both drawing correctly;
 AT.BAS 80 collision checks in 12,000 frames; Vyper's title-music tempo against the real-hardware
 recording moved from 0.985x to 1.000x. The display's own refresh of the 32 KB system RAM costs

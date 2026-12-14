@@ -49,11 +49,16 @@ impl I186 {
     /// the PCB timers have already been advanced by that many clocks.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
         // DMA has priority over the execution unit for the bus. With the
-        // prefetch model the EU runs on from its queue meanwhile (`biu`
-        // overlaps the transfer with the next instruction); without it a
-        // transfer stops the CPU.
+        // prefetch model the EU runs on from its queue during an isolated
+        // transfer (`biu` overlaps it with the next instruction), such as
+        // the DRAM refresh. While a channel keeps requesting (a burst, e.g.
+        // draining the I/O trap FIFO) DMA keeps the bus, so the CPU's next
+        // bus cycle, and with it the instruction, waits for the burst to
+        // end. Without the prefetch model a transfer stops the CPU.
         let cycles = match self.pcb.dma_step(bus) {
-            Some(c) if self.cpu.prefetch_model && !self.cpu.halted => {
+            Some(c)
+                if self.cpu.prefetch_model && !self.cpu.halted && !self.pcb.dma_requesting() =>
+            {
                 self.cpu.dma_bus += c;
                 self.cpu.step(bus, &mut self.pcb)
             }

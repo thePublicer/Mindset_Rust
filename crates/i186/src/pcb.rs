@@ -670,6 +670,11 @@ impl Pcb {
         unsync || ext || self.dma_tmr_pend[c]
     }
 
+    /// A DMA channel is requesting the bus (as of the last DRQ update).
+    pub fn dma_requesting(&self) -> bool {
+        self.dma_ready(0) || self.dma_ready(1)
+    }
+
     /// Perform one DMA transfer if a channel is requesting the bus.
     /// Returns the clocks the transfer occupied the bus.
     pub fn dma_step<B: Bus>(&mut self, bus: &mut B) -> Option<u32> {

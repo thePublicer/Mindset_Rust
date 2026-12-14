@@ -2204,6 +2204,36 @@ mod tests {
     }
 
     #[test]
+    fn dma_burst_holds_cpu_until_done() {
+        // An unsynchronized word burst copies 1800h-1807h to 2000h-2007h;
+        // the CPU's next instruction (mov ax,[2002h]) must see the copy:
+        // DMA keeps the bus while the channel is requesting.
+        let mut ram = Ram {
+            mem: vec![0; 0x100000],
+            io: vec![],
+        };
+        ram.mem[0x1000..0x1003].copy_from_slice(&[0xA1, 0x02, 0x20]);
+        ram.mem[0x1802..0x1804].copy_from_slice(&[0x34, 0x12]);
+        let mut chip = I186::new();
+        chip.cpu.sregs = [0, 0x0100, 0, 0];
+        chip.cpu.ip = 0;
+        for (r, v) in [
+            (0x60, 0x1800),
+            (0x61, 0),
+            (0x62, 0x2000),
+            (0x63, 0),
+            (0x64, 4),
+        ] {
+            chip.pcb.write(r, WORD, v);
+        }
+        chip.pcb.write(0x65, WORD, 0xB607); // mem->mem, inc, TC, unsync, word, start
+        while chip.cpu.ip == 0 {
+            chip.step(&mut ram);
+        }
+        assert_eq!(chip.cpu.regs[AX], 0x1234);
+    }
+
+    #[test]
     fn pusha_popa_enter_leave() {
         // mov ax,1; mov bx,2; pusha; xor ax,ax; popa; enter 4,0; leave
         let code = [
