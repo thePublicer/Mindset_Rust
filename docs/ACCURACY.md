@@ -26,7 +26,9 @@ accumulators, no drift.
 (same fixed-point widths, shifts and saturation): `s8(P1-0x80) * u8(P2)`, a 64-tick boxcar
 (187.5 kHz), three Chamberlin SVF stages (6th-order Butterworth, fc ~3.58 kHz) and a 14.6 Hz
 DC blocker. Host samples are point-sampled from the 187.5 kHz filter output. In the window,
-emulation is paced by the sound card's clock (about 3 frames queued), so audio never drifts.
+frames go out on a steady 59.9 Hz clock that the sound queue trims by up to 1% to hold about
+3 frames queued, so audio never drifts. (Waiting on the queue itself released frames in the
+~10 ms bursts the sound card drains it in: 10/22 ms frame times that juddered the picture.)
 `crates/mindset/tests/sound.rs` ports the RTL's cocotb sound tests with the same pass bands,
 including the real firmware's 1000 Hz PC beep (measured 984.8 Hz; the RTL expects ~985 Hz).
 

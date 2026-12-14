@@ -282,6 +282,8 @@ pub fn run(
 
     let frame_time = Duration::from_nanos(TU_FRAME * 1_000_000_000 / TU_PER_SEC);
     let mut next = Instant::now();
+    #[cfg(feature = "audio")]
+    let mut audio_level: Option<f64> = None;
     let mut held: Vec<HK> = Vec::new();
     let mut n = 0u64;
     while win.is_open() && frames.is_none_or(|f| n < f) {
@@ -333,18 +335,30 @@ pub fn run(
         win.update_with_buffer(m.frame(), H_VIS, V_VIS)
             .map_err(|e| e.to_string())?;
 
-        // With sound, pace on the device clock: keep ~3 frames queued.
+        // Frames go out on a steady clock. With sound, the queue depth only
+        // trims that clock (the sound card's crystal and the host's drift
+        // apart): waiting for the queue itself would release frames in the
+        // bursts the card drains it in (~10 ms), which judders the picture.
+        #[cfg_attr(not(feature = "audio"), allow(unused_mut))]
+        let mut period = frame_time;
         #[cfg(feature = "audio")]
         if let Some(snd) = sound {
             snd.push(&samples);
-            let target = snd.rate as usize / 20;
-            while snd.queued() > target {
-                std::thread::sleep(Duration::from_millis(1));
+            let target = snd.rate as f64 / 20.0; // ~3 frames queued
+            let q = snd.queued() as f64;
+            let l = audio_level.map_or(q, |l| l + (q - l) / 32.0);
+            audio_level = Some(l);
+            if q < target / 2.0 {
+                // Starting up, or after a stall: refill without waiting.
+                next = Instant::now();
+                continue;
             }
-            continue;
+            // Up to 1% slower with too much queued, faster with too little.
+            let err = ((l - target) / target).clamp(-1.0, 1.0);
+            period = frame_time.mul_f64(1.0 + 0.01 * err);
         }
 
-        next += frame_time;
+        next += period;
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
