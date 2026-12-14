@@ -6,7 +6,7 @@ use mindset::keyboard::{keys as K, Key};
 use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::Machine;
-use minifb::{Key as HK, KeyRepeat, Scale, Window, WindowOptions};
+use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 fn map_key(k: HK) -> Option<Key> {
     Some(match k {
@@ -96,6 +96,52 @@ fn map_key(k: HK) -> Option<Key> {
     })
 }
 
+/// Screen pixels per mouse count. The Mindset mouse sends raw counts; PC Paintbrush
+/// moves its cursor 2 pixels of this 752-pixel-wide picture per count, so this
+/// keeps the guest cursor under the host pointer there.
+const PX_PER_COUNT: f32 = 2.0;
+
+/// Host pointer -> Mindset mouse. There is no pointer capture: motion over the
+/// window becomes counts, and the host cursor is hidden there so only the
+/// guest's cursor shows. Buttons are released when the pointer leaves.
+#[derive(Default)]
+struct HostMouse {
+    last: Option<(f32, f32)>,
+    acc: (f32, f32),
+}
+
+impl HostMouse {
+    fn poll(&mut self, win: &mut Window, m: &mut Machine) {
+        let keys = &mut m.board.keys;
+        let pos = if win.is_active() {
+            win.get_mouse_pos(MouseMode::Discard)
+        } else {
+            None
+        };
+        let Some((x, y)) = pos else {
+            self.last = None;
+            self.acc = (0.0, 0.0);
+            keys.mouse_left = false;
+            keys.mouse_right = false;
+            return;
+        };
+        if let Some((lx, ly)) = self.last {
+            self.acc.0 += (x - lx) / PX_PER_COUNT;
+            self.acc.1 += (y - ly) / PX_PER_COUNT;
+            let (dx, dy) = (self.acc.0.trunc(), self.acc.1.trunc());
+            self.acc.0 -= dx;
+            self.acc.1 -= dy;
+            keys.mouse_move(
+                dx.clamp(-127.0, 127.0) as i32,
+                dy.clamp(-127.0, 127.0) as i32,
+            );
+        }
+        self.last = Some((x, y));
+        keys.mouse_left = win.get_mouse_down(MouseButton::Left);
+        keys.mouse_right = win.get_mouse_down(MouseButton::Right);
+    }
+}
+
 pub fn run(
     m: &mut Machine,
     scale: usize,
@@ -120,6 +166,8 @@ pub fn run(
         },
     )
     .map_err(|e| e.to_string())?;
+    win.set_cursor_visibility(false);
+    let mut mouse = HostMouse::default();
 
     #[cfg(feature = "gamepad")]
     let mut pads = match crate::gamepad::Gamepads::open() {
@@ -152,6 +200,7 @@ pub fn run(
             }
         }
         held = now_held;
+        mouse.poll(&mut win, m);
         #[cfg(feature = "gamepad")]
         if let Some(p) = &mut pads {
             let j = p.poll();

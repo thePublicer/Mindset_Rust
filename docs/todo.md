@@ -31,7 +31,8 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.
-- [ ] **Mouse** host input (the matrix decodes it; the window does not feed it yet).
+- [ ] **Mouse pointer capture**: minifb cannot lock the pointer, so the window feeds pointer
+      motion over it; a relative-motion backend would stop the guest and host cursors drifting.
 - [ ] **Gamepads on Linux/Windows**: try gilrs pads there (macOS is play-tested).
 
 ## Accuracy

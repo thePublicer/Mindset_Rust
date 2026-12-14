@@ -80,6 +80,10 @@ Debug:
   --trace-from <frame>  Start the instruction log at this frame (headless)
   --io-log              Log every I/O access
   --gcp-log             Log GCP blits
+  --mouse <frame>:<dx>,<dy>[,<buttons>]
+                        From that frame on, move the mouse dx,dy counts per frame
+                        (dy positive = down) and hold buttons L and/or R; headless,
+                        repeatable (e.g. 3000:4,0,L ... 3100:0,0)
   --pad-log             Print every gamepad -> joystick change (window)
   --rs232-log           Print bytes passing through the RS-232 TCP bridge
 ";
@@ -119,6 +123,7 @@ struct Args {
     scale: usize,
     typing: Vec<(u64, String)>,
     joy: Vec<(u64, u8)>,
+    mouse: Vec<(u64, MouseIn)>,
     mute: bool,
     wav: Option<PathBuf>,
     trace: bool,
@@ -151,6 +156,7 @@ fn parse_args() -> Result<Args, String> {
         scale: 1,
         typing: Vec::new(),
         joy: Vec::new(),
+        mouse: Vec::new(),
         mute: false,
         wav: None,
         trace: false,
@@ -226,6 +232,7 @@ fn parse_args() -> Result<Args, String> {
                     .replace("\\t", "\t");
                 a.typing.push((f, t));
             }
+            "--mouse" => a.mouse.push(parse_mouse(&val("--mouse")?)?),
             "--joy" => {
                 use mindset::keyboard::joy;
                 let v = val("--joy")?;
@@ -269,6 +276,46 @@ fn parse_args() -> Result<Args, String> {
         return Err(format!("no ROMs given\n\n{USAGE}"));
     }
     Ok(a)
+}
+
+/// Headless mouse input: per-frame motion and held buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MouseIn {
+    dx: i32,
+    dy: i32,
+    left: bool,
+    right: bool,
+}
+
+fn parse_mouse(v: &str) -> Result<(u64, MouseIn), String> {
+    let bad = || format!("--mouse {v}: expected <frame>:<dx>,<dy>[,<L|R|LR>]");
+    let (f, rest) = v.split_once(':').ok_or_else(bad)?;
+    let f = f.parse().map_err(|_| bad())?;
+    let mut it = rest.split(',');
+    let mut num = || -> Result<i32, String> {
+        it.next()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|n: &i32| n.abs() <= 127)
+            .ok_or_else(bad)
+    };
+    let (dx, dy) = (num()?, num()?);
+    let b = rest
+        .splitn(3, ',')
+        .nth(2)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if b.chars().any(|c| c != 'L' && c != 'R') {
+        return Err(bad());
+    }
+    Ok((
+        f,
+        MouseIn {
+            dx,
+            dy,
+            left: b.contains('L'),
+            right: b.contains('R'),
+        },
+    ))
 }
 
 fn rtc_of<T: Datelike + Timelike>(t: T) -> Rtc {
@@ -486,6 +533,12 @@ fn run() -> Result<(), String> {
                     eprintln!("--type: no key for {bad:?}");
                 }
             }
+            if let Some((_, mi)) = args.mouse.iter().rev().find(|(at, _)| *at <= f) {
+                let k = &mut m.board.keys;
+                k.mouse_move(mi.dx, mi.dy);
+                k.mouse_left = mi.left;
+                k.mouse_right = mi.right;
+            }
             if let Some((_, j)) = args.joy.iter().rev().find(|(at, _)| *at == f) {
                 m.board.keys.joystick = *j;
             }
@@ -576,5 +629,26 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_option() {
+        let m = |dx, dy, left, right| MouseIn {
+            dx,
+            dy,
+            left,
+            right,
+        };
+        assert_eq!(parse_mouse("10:3,-2"), Ok((10, m(3, -2, false, false))));
+        assert_eq!(parse_mouse("5:0,0,L"), Ok((5, m(0, 0, true, false))));
+        assert_eq!(parse_mouse("5:1,1,rl"), Ok((5, m(1, 1, true, true))));
+        assert!(parse_mouse("5:1").is_err());
+        assert!(parse_mouse("5:200,0").is_err());
+        assert!(parse_mouse("5:1,1,X").is_err());
     }
 }

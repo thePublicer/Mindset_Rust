@@ -19,6 +19,7 @@ follows MAME's `mindset.cpp`.
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
+| Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; the window turns host pointer motion over it into counts (no pointer capture); `--mouse` for scripted runs |
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
@@ -79,8 +80,16 @@ RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (
 so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);
 `--rs232 loopback` fits a loopback plug, `--rs232 none` the bare module.
 
-Headless runs can type and use the joystick: `--type '1800:dir\n'` types `dir` and Return from frame 1800,
-`--joy 2800:L1` holds left + button 1 from frame 2800 (`--joy 3000:` releases).
+Headless runs can type and use the joystick and mouse: `--type '1800:dir\n'` types `dir` and Return from frame 1800,
+`--joy 2800:L1` holds left + button 1 from frame 2800 (`--joy 3000:` releases),
+`--mouse 5000:2,-1,L` moves the mouse 2 right and 1 up per frame with the left button held
+from frame 5000 (`--mouse 5040:0,0` stops and releases).
+
+In the window, the Mindset mouse follows the host pointer while it is over the window (the host
+cursor is hidden there; there is no pointer capture, so the guest cursor can drift from the
+host pointer once the guest clamps it at a screen edge: leave and re-enter the window to carry
+on). One count is two pixels of the 752x480 picture, which keeps PC Paintbrush's cursor under the
+pointer.
 
 Sound plays through the default output device (`--mute` to turn it off); `--wav out.wav`
 records it, headless too. `--help` lists every option. In the window, F11 is the Mindset
