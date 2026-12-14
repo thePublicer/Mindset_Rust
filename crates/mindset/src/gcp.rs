@@ -118,11 +118,6 @@ impl Gcp {
             }
             ops += self.blit(m, &p);
             self.blits += 1;
-            // Mode bit 0x0400 inverts the collision flag (MAME's reading; no
-            // known user).
-            if p.mode & 0x0080 != 0 && p.mode & 0x0400 != 0 {
-                self.collided = !self.collided;
-            }
             if self.log && p.mode & 0x0080 != 0 {
                 eprintln!(
                     "GCP: collision {}",
@@ -212,6 +207,7 @@ impl Gcp {
         let transparent = p.mode & (1 << 6) != 0;
         let bpp = (p.mode >> 11) & 3;
         let detect = p.mode & (1 << 7) != 0;
+        let all_except = p.mode & (1 << 10) != 0;
 
         let (mut sa, mut da) = (p.src_adr, p.dst_adr);
         for _ in 0..p.height {
@@ -247,7 +243,7 @@ impl Gcp {
                 } else {
                     cmask
                 };
-                if detect && !self.collided && collides(dst, eff, bpp, p.kmask) {
+                if detect && !self.collided && collides(dst, eff, bpp, p.kmask, all_except) {
                     self.collided = true;
                 }
                 m.wr(phys(p.dst_seg, dc), sw((dst & !eff) | (blend & eff)));
@@ -272,10 +268,12 @@ impl Gcp {
 }
 
 /// Whether any pixel written (`eff`) lands on an old destination pixel that
-/// matches the collision pattern: the kmask's high nibble is the mask and its
-/// low nibble the value (a guess: the BIOS's INT EFh AH=12h takes them in BH
-/// and BL, and the one known user, GW-BASIC, passes 1 and 1).
-fn collides(dst: u16, eff: u16, bpp: u16, kmask: u16) -> bool {
+/// matches the collision pattern: the kmask's high nibble is the mask (0 bits
+/// are "don't care") and its low nibble the pattern, from INT EFh AH=12h's BH
+/// and BL (Software Developer's Guide, SET COLLISION PATTERN).
+/// `all_except` (mode bit 0x0400, AH=12h AL=1, the ISV Toolkit Guide's
+/// "all-except mode") reports pixels that do not match instead.
+fn collides(dst: u16, eff: u16, bpp: u16, kmask: u16, all_except: bool) -> bool {
     let (w, unit) = match bpp {
         0 => (1, 1u16),
         1 => (2, 0b11),
@@ -285,7 +283,7 @@ fn collides(dst: u16, eff: u16, bpp: u16, kmask: u16) -> bool {
     let (mask, val) = ((kmask >> 8) & 0xF & unit, kmask & 0xF & unit);
     let mut i = 0;
     while i < 16 {
-        if (eff >> i) & unit != 0 && ((dst >> i) ^ val) & mask == 0 {
+        if (eff >> i) & unit != 0 && ((((dst >> i) ^ val) & mask == 0) != all_except) {
             return true;
         }
         i += w;
@@ -409,9 +407,13 @@ mod tests {
         assert!(!collision_run(0x0000, 0xFFFF, 0x01C0, 0x0101));
         // Without the detect bit (0x0080) nothing is reported.
         assert!(!collision_run(0x0F00, 0x0100, 0x0140, 0x0101));
-        // Mode bit 0x0400 inverts the flag.
-        assert!(!collision_run(0x0F00, 0x0100, 0x05C0, 0x0101));
-        assert!(collision_run(0x0F00, 0x00F0, 0x05C0, 0x0101));
+        // All-except mode (0x0400): a hit where a written pixel lands on a
+        // destination pixel that does NOT match.
+        assert!(collision_run(0x0F00, 0x0100, 0x05C0, 0x0101));
+        assert!(!collision_run(0x0F00, 0x0F00, 0x05C0, 0x0101));
+        // Mask 0 matches everything: always a hit, never in all-except mode.
+        assert!(collision_run(0x0F00, 0x0000, 0x01C0, 0x0000));
+        assert!(!collision_run(0x0F00, 0x0000, 0x05C0, 0x0000));
     }
 
     #[test]

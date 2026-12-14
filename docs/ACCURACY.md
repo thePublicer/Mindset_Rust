@@ -91,8 +91,15 @@ is 77 checks, 49 hits and 28 misses (boxes overlapping, faces not touching); wit
 always-set bit all 77 were hits. The Mindset Software Developer's Guide (in thePublicer/mindset-c, `doc/`; also on bitsavers)
 confirms the pattern: SET COLLISION PATTERN (AH=12h) takes the pattern in BL and a don't-care mask
 in BH (0 bits are ignored, so mask 0 collides after every blit); the BIOS stores them as the
-packet's kmask with BH in the high byte. Packet mode bit 0x0400 is still a guess (MAME's "invert
-collision flag"; no known user).
+packet's kmask with BH in the high byte. Packet mode bit 0x0400 is the ISV Toolkit Guide's
+"all-except mode" (Oct 1984, on bitsavers): SET COLLISION PATTERN's AL, which the Developer's
+Guide calls reserved, is a polarity, and AL=1 "reverses the meaning of the pattern/mask, indicating
+a collision on anything except pixels matching the pattern/mask"; the BIOS turns AL != 0 into
+this bit (F800:3D77). So it inverts the per-pixel match, not the final flag (MAME's "invert
+collision flag"). No known software uses it. The pattern is compared with the destination pixel
+before the write: GW-BASIC's check blits with replace, so comparing the written pixel would make
+every opaque pixel a hit. The Apr 1984 Service Manual lists "Graphics Coprocessor Test Failed"
+among the power-on self-test errors, which is the boot-time test below.
 
 A collision also raises the GCP interrupt, with or without the task-done interrupt: the guide says
 "The system makes a collision interrupt call at the end of a BLT operation that caused a
@@ -100,7 +107,11 @@ collision", and GCP WAIT (AH=18h) returns per-blit collision bits that the BIOS 
 its interrupt path (F800:3ED0). The guide's interrupt table lists one shared "Keyboard/GCP"
 interrupt, which matches the wiring above. AH=16h's three flags are, per the guide, bit 0 clip
 detect (done by the BIOS in software), bit 1 collision detect, bit 2 task-done interrupt. AH=24h
-status: bit 0 idle, bit 1 "system flag", bit 2 collision. During boot the BIOS ends a run of
+status: bit 0 idle, bit 1 "system flag", bit 2 collision. The ISV Toolkit Guide's get_GCP_status
+names bit 1 system_fly: "system is in flyback trace of video signal, GCP is inactive, but may have
+task pending". Here it is set together with bit 0 when a command finishes (as the FPGA core does);
+the BIOS waits for it before reprogramming the GCP, so tying it to vertical retrace would stall
+those waits for up to a frame, and nothing seen so far shows that the real machine does. During boot the BIOS ends a run of
 one-pixel blits at all 16 shifts with one that has collision detection on and mask 0; it collides,
 and the BIOS acknowledges the interrupt once its interrupts are on (+23 instructions in the DOS
 boot). AT.BAS gets one interrupt per collision (49 in 12,000 frames).
