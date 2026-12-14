@@ -1,0 +1,563 @@
+//! Mindset main board: memory map, I/O decode, and all peripherals except
+//! the 80186 itself. Implements [`i186::Bus`].
+//!
+//! Decode follows `Mindset_MiSTer/rtl/mindset_top.sv`.
+
+use i186::bus::{Bus, ByteSel, HI, LO};
+use mcs48::{Mcs48, Pins, CLOCKS_PER_CYCLE};
+
+use crate::fdc::Fdc;
+use crate::gcp::{Gcp, GcpMem};
+use crate::iotrap::IoTrap;
+use crate::keyboard::KeyMatrix;
+use crate::timing::*;
+use crate::vdp::Vdp;
+
+/// Host wall-clock time handed to the System MCU's battery-backed clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Rtc {
+    pub sec: u8,
+    pub min: u8,
+    pub hour: u8,
+    /// 1 = Sunday
+    pub dow: u8,
+    pub day: u8,
+    pub month: u8,
+    /// Two-digit year (e.g. 84)
+    pub year: u8,
+}
+
+/// Bus occupancy charged to the CPU per GCP memory operation.
+///
+/// MAME runs the blit instantly; the FPGA runs it at 28.6 MHz with a
+/// one-clock BRAM. Real GCP timing is undocumented, so this models the
+/// FPGA (~1 CPU clock per 16-bit operation) until measured on hardware.
+pub const GCP_CLOCKS_PER_OP: u32 = 1;
+
+pub struct Board {
+    // Configuration
+    pub ram_512k: bool,
+    pub vram_128k: bool,
+    pub bios_64k: bool,
+    pub stereo_en: bool,
+
+    pub ram: Vec<u8>,
+    pub vram: Vec<u8>,
+    pub bios: Vec<u8>,
+    pub cart1: Option<Vec<u8>>,
+    pub cart2: Option<Vec<u8>>,
+
+    pub vdp: Vdp,
+    pub gcp: Gcp,
+    pub iotrap: IoTrap,
+    pub fdc: Fdc,
+
+    pub sys: Mcs48,
+    pub snd: Mcs48,
+    pub stereo: Mcs48,
+    pub kbd: Mcs48,
+    sys_t: u64,
+    snd_t: u64,
+    stereo_t: u64,
+    kbd_t: u64,
+    pub keys: KeyMatrix,
+
+    /// Battery-backed System MCU RAM[0x20..0x40].
+    pub sys_nvram: Option<[u8; 32]>,
+    pub rtc: Option<Rtc>,
+    nv_restored: bool,
+
+    /// On-board DAC latches (P1 = waveform, P2 = volume).
+    pub ob_wave: u8,
+    pub ob_vol: u8,
+    pub st_wave: u8,
+    pub st_vol: u8,
+
+    /// Current time (TU) of the CPU instruction being executed.
+    pub now: u64,
+    next_line: u64,
+    stall: u32,
+    pub new_frame: bool,
+    pub io_log: bool,
+}
+
+/// Default System MCU NVRAM contents (`nvram_default_byte` in the RTL).
+fn nvram_default(i: usize) -> u8 {
+    match i {
+        0x02 | 0x03 => 0,
+        0x04 => 12,
+        0x05 | 0x06 => 1,
+        0x07 => 4,
+        0x08 => 84,
+        0x1D => 0x34,
+        0x1E => 0x6D,
+        _ => 0,
+    }
+}
+
+impl Board {
+    pub fn new() -> Self {
+        Board {
+            ram_512k: false,
+            vram_128k: false,
+            bios_64k: false,
+            stereo_en: false,
+            ram: vec![0; 512 * 1024],
+            vram: vec![0; 128 * 1024],
+            bios: vec![0xFF; 64 * 1024],
+            cart1: None,
+            cart2: None,
+            vdp: Vdp::new(),
+            gcp: Gcp::default(),
+            iotrap: IoTrap::new(),
+            fdc: Fdc::new(),
+            sys: Mcs48::new(true),
+            snd: Mcs48::new(true),
+            stereo: Mcs48::new(true),
+            kbd: Mcs48::new(false),
+            sys_t: 0,
+            snd_t: 0,
+            stereo_t: 0,
+            kbd_t: 0,
+            keys: KeyMatrix::default(),
+            sys_nvram: None,
+            rtc: None,
+            nv_restored: false,
+            ob_wave: 0x80,
+            ob_vol: 0,
+            st_wave: 0x80,
+            st_vol: 0,
+            now: 0,
+            next_line: TU_LINE,
+            stall: 0,
+            new_frame: false,
+            io_log: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.vdp.reset();
+        self.iotrap.reset();
+        self.fdc.reset();
+        self.sys.reset();
+        self.snd.reset();
+        self.stereo.reset();
+        self.kbd.reset();
+        self.nv_restored = false;
+        self.ob_wave = 0x80;
+        self.ob_vol = 0;
+        self.st_wave = 0x80;
+        self.st_vol = 0;
+        self.sys_t = self.now;
+        self.snd_t = self.now;
+        self.stereo_t = self.now;
+        self.kbd_t = self.now;
+    }
+
+    // ------------------------------------------------------------------
+    // Interrupt / DMA request lines
+    // ------------------------------------------------------------------
+
+    /// External interrupt pins INT0..INT3 of the 80186.
+    pub fn int_lines(&self) -> [bool; 4] {
+        [
+            self.fdc.int || self.iotrap.int,
+            self.vdp.irq_vblank(),
+            self.vdp.irq_scanline(),
+            self.sys.p2_pins() & 0x80 == 0,
+        ]
+    }
+
+    pub fn drq_lines(&self) -> [bool; 2] {
+        [false, self.fdc.drq || self.iotrap.drq]
+    }
+
+    /// Module-ID mode (System MCU P2[6] low).
+    pub fn module_id_mode(&self) -> bool {
+        self.sys.p2_pins() & 0x40 == 0
+    }
+
+    /// Front-panel LEDs (yellow, green, red).
+    pub fn leds(&self) -> (bool, bool, bool) {
+        let p2 = self.sys.p2_pins();
+        (p2 & 1 == 0, p2 & 2 == 0, p2 & 4 == 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Time
+    // ------------------------------------------------------------------
+
+    /// Bring every device up to time `t` (TU).
+    pub fn sync(&mut self, t: u64) {
+        self.run_mcus(t);
+        self.fdc.run_until(t);
+        while self.next_line <= t {
+            if self.vdp.end_line(&self.vram, self.vram_128k) {
+                self.new_frame = true;
+            }
+            self.next_line += TU_LINE;
+        }
+    }
+
+    /// Run the MCUs in lock-step (always advancing the one furthest
+    /// behind) so the keyboard MCU's bit-banged serial link into the
+    /// System MCU's T0 pin is sampled with machine-cycle accuracy.
+    fn run_mcus(&mut self, t: u64) {
+        let sys_cyc = TU_SYSMCU * CLOCKS_PER_CYCLE as u64;
+        let kbd_cyc = TU_KBDMCU * CLOCKS_PER_CYCLE as u64;
+        let snd_cyc = TU_SNDMCU * CLOCKS_PER_CYCLE as u64;
+        loop {
+            let mut best = u64::MAX;
+            let mut which = 0;
+            for (i, tt) in [self.sys_t, self.kbd_t, self.snd_t].into_iter().enumerate() {
+                if tt < t && tt < best {
+                    best = tt;
+                    which = i;
+                }
+            }
+            if self.stereo_en && self.stereo_t < t && self.stereo_t < best {
+                best = self.stereo_t;
+                which = 3;
+            }
+            if best == u64::MAX {
+                break;
+            }
+            match which {
+                0 => {
+                    let mut pins = SysPins {
+                        kbd_tx: self.kbd.p2 & 0x40 != 0,
+                        fdc_int: self.fdc.int,
+                    };
+                    let n = self.sys.step(&mut pins);
+                    self.sys_t += n as u64 * sys_cyc;
+                    if !self.nv_restored && self.sys.pc == 0x100 {
+                        self.restore_sys_nvram();
+                    }
+                }
+                1 => {
+                    let mut pins = KbdPins {
+                        keys: &mut self.keys,
+                        p1: self.kbd.p1,
+                        p2: self.kbd.p2,
+                    };
+                    let n = self.kbd.step(&mut pins);
+                    self.kbd_t += n as u64 * kbd_cyc;
+                }
+                2 => {
+                    let mut pins = DacPins {
+                        wave: &mut self.ob_wave,
+                        vol: &mut self.ob_vol,
+                    };
+                    let n = self.snd.step(&mut pins);
+                    self.snd_t += n as u64 * snd_cyc;
+                }
+                _ => {
+                    let mut pins = DacPins {
+                        wave: &mut self.st_wave,
+                        vol: &mut self.st_vol,
+                    };
+                    let n = self.stereo.step(&mut pins);
+                    self.stereo_t += n as u64 * snd_cyc;
+                }
+            }
+        }
+    }
+
+    /// The cold-boot firmware wipes RAM[0x20..0x3F] and jumps to 0x100; at
+    /// that point the battery-backed contents (and host RTC) are restored,
+    /// as `NV_RESTORE` does in the RTL.
+    fn restore_sys_nvram(&mut self) {
+        self.nv_restored = true;
+        for i in 0..32 {
+            let rtc = self.rtc.and_then(|r| match i {
+                2 => Some(r.sec),
+                3 => Some(r.min),
+                4 => Some(r.hour),
+                5 => Some(r.dow),
+                6 => Some(r.day),
+                7 => Some(r.month),
+                8 => Some(r.year),
+                _ => None,
+            });
+            let v = rtc.unwrap_or_else(|| match &self.sys_nvram {
+                Some(nv) => nv[i],
+                None => nvram_default(i),
+            });
+            self.sys.ram[0x20 + i] = v;
+        }
+    }
+
+    /// Current battery-backed NVRAM contents (for saving).
+    pub fn sys_nvram_snapshot(&self) -> [u8; 32] {
+        let mut out = [0; 32];
+        out.copy_from_slice(&self.sys.ram[0x20..0x40]);
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Memory decode
+    // ------------------------------------------------------------------
+
+    fn mem_rd(&self, a: u32) -> u16 {
+        let a = a & 0xFFFFE;
+        let w = |buf: &[u8], i: usize| buf[i] as u16 | (buf[i + 1] as u16) << 8;
+        let top = a >> 16;
+        if (self.ram_512k && a < 0x80000) || (!self.ram_512k && a < 0x40000) {
+            return w(&self.ram, a as usize);
+        }
+        match top {
+            0x8 => {
+                if let Some(c) = &self.cart1 {
+                    return w(c, (a & 0xFFFF) as usize % c.len().max(2));
+                }
+            }
+            0xC => {
+                if let Some(c) = &self.cart2 {
+                    return w(c, (a & 0x7FFF) as usize % c.len().max(2));
+                }
+            }
+            _ => {}
+        }
+        if self.is_vram(a) {
+            return w(&self.vram, (a & 0x1FFFF) as usize);
+        }
+        if (self.bios_64k && top == 0xF) || (!self.bios_64k && a >= 0xF8000) {
+            let off = if self.bios_64k {
+                a & 0xFFFF
+            } else {
+                a & 0x7FFF
+            };
+            return w(&self.bios, off as usize);
+        }
+        0xFFFF
+    }
+
+    fn is_vram(&self, a: u32) -> bool {
+        if self.vram_128k {
+            (0xA0000..0xC0000).contains(&a)
+        } else {
+            (0xB8000..0xC0000).contains(&a)
+        }
+    }
+
+    fn mem_wr(&mut self, a: u32, sel: ByteSel, d: u16) {
+        let a = a & 0xFFFFE;
+        let put = |buf: &mut [u8], i: usize| {
+            if sel & LO != 0 {
+                buf[i] = d as u8;
+            }
+            if sel & HI != 0 {
+                buf[i + 1] = (d >> 8) as u8;
+            }
+        };
+        if (self.ram_512k && a < 0x80000) || (!self.ram_512k && a < 0x40000) {
+            put(&mut self.ram, a as usize);
+        } else if self.is_vram(a) {
+            put(&mut self.vram, (a & 0x1FFFF) as usize);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // I/O decode
+    // ------------------------------------------------------------------
+
+    fn io_rd(&mut self, port: u16, sel: ByteSel) -> u16 {
+        let lo = sel & LO != 0;
+        let a0 = port & 2 != 0;
+        match port {
+            0x0000..=0x7FFF => {
+                let a15 = (port & 0x7FFE) | (sel == HI) as u16;
+                self.iotrap.access(false, a15, 0);
+                0
+            }
+            0x8040 | 0x8041 => self.iotrap.dma_read(),
+            0x8048 | 0x8049 => {
+                self.iotrap.irq_clear();
+                0
+            }
+            0x804C | 0x804D => {
+                self.iotrap.disable();
+                0
+            }
+            0x8054 if lo => self.fdc.dma_read() as u16,
+            0x805C | 0x805D => {
+                self.fdc.irq_clear();
+                0
+            }
+            0x8060 => self.fdc.msr() as u16,
+            0x8062 if lo => self.fdc.fifo_read(self.now) as u16,
+            0x8080..=0x80BF if lo => {
+                if !self.stereo_en {
+                    0
+                } else if self.module_id_mode() {
+                    0x13
+                } else {
+                    self.stereo.host_read(a0) as u16
+                }
+            }
+            0x80C0..=0x813F => 0, // RS-232 / SASI modules: not fitted
+            0x8280..=0x8283 if lo => self.sys.host_read(a0) as u16,
+            0x82A0..=0x82A3 if lo => self.snd.host_read(a0) as u16,
+            0x8300 | 0x8301 => 0,
+            0x8320..=0x8323 => self.vdp.io_read(a0, &self.vram, self.vram_128k),
+            _ => 0,
+        }
+    }
+
+    fn io_wr(&mut self, port: u16, sel: ByteSel, d: u16) {
+        let lo = sel & LO != 0;
+        let a0 = port & 2 != 0;
+        let b = d as u8;
+        match port {
+            0x0000..=0x7FFF => {
+                let a15 = (port & 0x7FFE) | (sel == HI) as u16;
+                self.iotrap.access(true, a15, d);
+            }
+            0x8044 | 0x8045 => self.iotrap.enable(),
+            0x8050 if lo => self.fdc.ctrl_write(b, self.now),
+            0x8054 if lo => self.fdc.dma_write(b),
+            0x8058 | 0x8059 => self.fdc.dma_count_write(d),
+            0x8062 if lo => self.fdc.fifo_write(b, self.now),
+            0x8080..=0x80BF if lo => {
+                if self.stereo_en && !self.module_id_mode() {
+                    self.stereo.host_write(a0, b);
+                }
+            }
+            0x8280..=0x8283 if lo => self.sys.host_write(a0, b),
+            0x82A0..=0x82A3 if lo => self.snd.host_write(a0, b),
+            0x8300 | 0x8301 => {
+                let mut gm = GcpBus { board: self };
+                let mut gcp = std::mem::take(&mut gm.board.gcp);
+                let ops = gcp.trigger(&mut gm);
+                self.gcp = gcp;
+                self.stall += ops * GCP_CLOCKS_PER_OP;
+            }
+            0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
+            _ => {}
+        }
+    }
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct GcpBus<'a> {
+    board: &'a mut Board,
+}
+
+impl GcpMem for GcpBus<'_> {
+    fn rd(&mut self, a: u32) -> u16 {
+        let a = a & 0xFFFFF;
+        if a & 1 == 0 {
+            self.board.mem_rd(a)
+        } else {
+            let lo = self.board.mem_rd(a & !1) >> 8;
+            let hi = self.board.mem_rd((a + 1) & 0xFFFFF) & 0xFF;
+            lo | (hi << 8)
+        }
+    }
+    fn wr(&mut self, a: u32, v: u16) {
+        let a = a & 0xFFFFF;
+        if a & 1 == 0 {
+            self.board.mem_wr(a, 3, v);
+        } else {
+            self.board.mem_wr(a & !1, HI, (v & 0xFF) << 8);
+            self.board.mem_wr((a + 1) & 0xFFFFF, LO, v >> 8);
+        }
+    }
+}
+
+impl Bus for Board {
+    fn mem_read(&mut self, addr: u32, _sel: ByteSel) -> u16 {
+        self.mem_rd(addr)
+    }
+
+    fn mem_write(&mut self, addr: u32, sel: ByteSel, data: u16) {
+        self.mem_wr(addr, sel, data)
+    }
+
+    fn io_read(&mut self, port: u16, sel: ByteSel) -> u16 {
+        // Bring the MCUs/FDC up to "now" so handshakes see current state.
+        let now = self.now;
+        self.run_mcus(now);
+        self.fdc.run_until(now);
+        let v = self.io_rd(port, sel);
+        if self.io_log {
+            eprintln!("IN  {port:04X}.{sel} -> {v:04X}");
+        }
+        v
+    }
+
+    fn io_write(&mut self, port: u16, sel: ByteSel, data: u16) {
+        let now = self.now;
+        self.run_mcus(now);
+        self.fdc.run_until(now);
+        if self.io_log {
+            eprintln!("OUT {port:04X}.{sel} <- {data:04X}");
+        }
+        self.io_wr(port, sel, data)
+    }
+
+    fn take_stall(&mut self) -> u32 {
+        std::mem::take(&mut self.stall)
+    }
+}
+
+// ----------------------------------------------------------------------
+// MCU pin adapters
+// ----------------------------------------------------------------------
+
+struct SysPins {
+    kbd_tx: bool,
+    fdc_int: bool,
+}
+
+impl Pins for SysPins {
+    fn t0(&mut self) -> bool {
+        self.kbd_tx
+    }
+    fn t1(&mut self) -> bool {
+        !self.fdc_int
+    }
+}
+
+struct KbdPins<'a> {
+    keys: &'a mut KeyMatrix,
+    p1: u8,
+    p2: u8,
+}
+
+impl Pins for KbdPins<'_> {
+    fn bus_in(&mut self, p1: u8, p2: u8) -> u8 {
+        self.keys.scan(p1, p2) as u8
+    }
+    fn t1(&mut self) -> bool {
+        self.keys.scan(self.p1, self.p2) & 0x100 != 0
+    }
+    fn bus_read_strobe(&mut self, p1: u8, p2: u8) {
+        self.keys.bus_read(p1, p2);
+    }
+    fn p1_write(&mut self, v: u8) {
+        self.p1 = v;
+    }
+    fn p2_write(&mut self, v: u8) {
+        self.p2 = v;
+    }
+}
+
+struct DacPins<'a> {
+    wave: &'a mut u8,
+    vol: &'a mut u8,
+}
+
+impl Pins for DacPins<'_> {
+    fn p1_write(&mut self, v: u8) {
+        *self.wave = v;
+    }
+    fn p2_write(&mut self, v: u8) {
+        *self.vol = v;
+    }
+}

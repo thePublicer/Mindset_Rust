@@ -1,0 +1,292 @@
+//! `mindset` — command-line / windowed frontend.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use chrono::{Datelike, Local, Timelike};
+use mindset::timing::{TU_FRAME, TU_PER_SEC};
+use mindset::vdp::{H_VIS, V_VIS};
+use mindset::{Config, Machine, Model, RomSet, Rtc};
+
+#[cfg(feature = "window")]
+mod window;
+
+const USAGE: &str = "\
+Usage: mindset [OPTIONS]
+
+ROMs (one of):
+  --bios <boot.rom>     MiSTer-style 38 KB (M1001) or 70 KB (Mindset II) boot.rom
+  --rom-dir <dir>       Directory with the MAME ROM files
+
+Machine:
+  --m1001               Force 256 KB RAM / 32 KB VRAM
+  --mindset2            Force 512 KB RAM / 128 KB VRAM
+  --stereo              Fit the Slot 0 stereo sound module
+  --nvram <file>        Battery-backed System MCU NVRAM (32 bytes; created on exit)
+  --cart1 <file>        Left cartridge ROM (0x80000, up to 64 KB)
+  --cart2 <file>        Right cartridge ROM (0xC0000, up to 32 KB)
+  --floppy-a <img>      Drive A: raw .IMG/.DSK (160 KB-1.44 MB) or ImageDisk .IMD
+  --floppy-b <img>      Drive B:
+  --save-disks          Write modified raw floppy images back on exit
+
+Run mode:
+  --headless            No window
+  --frames <n>          Stop after n frames (default: run until window closes; 300 headless)
+  --screenshot <png>    Save the final frame as PNG
+  --scale <n>           Window scale (default 1)
+
+Debug:
+  --trace               Log every instruction (very slow)
+  --trace-from <frame>  Start the instruction log at this frame (headless)
+  --io-log              Log every I/O access
+  --gcp-log             Log GCP blits
+";
+
+struct Args {
+    bios: Option<PathBuf>,
+    rom_dir: Option<PathBuf>,
+    model: Model,
+    stereo: bool,
+    nvram: Option<PathBuf>,
+    cart1: Option<PathBuf>,
+    cart2: Option<PathBuf>,
+    floppy: [Option<PathBuf>; 2],
+    save_disks: bool,
+    headless: bool,
+    frames: Option<u64>,
+    screenshot: Option<PathBuf>,
+    scale: usize,
+    trace: bool,
+    trace_from: Option<u64>,
+    io_log: bool,
+    gcp_log: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        bios: None,
+        rom_dir: None,
+        model: Model::Auto,
+        stereo: false,
+        nvram: None,
+        cart1: None,
+        cart2: None,
+        floppy: [None, None],
+        save_disks: false,
+        headless: false,
+        frames: None,
+        screenshot: None,
+        scale: 1,
+        trace: false,
+        trace_from: None,
+        io_log: false,
+        gcp_log: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--bios" => a.bios = Some(val("--bios")?.into()),
+            "--rom-dir" => a.rom_dir = Some(val("--rom-dir")?.into()),
+            "--m1001" => a.model = Model::M1001,
+            "--mindset2" => a.model = Model::Mindset2,
+            "--stereo" => a.stereo = true,
+            "--nvram" => a.nvram = Some(val("--nvram")?.into()),
+            "--cart1" => a.cart1 = Some(val("--cart1")?.into()),
+            "--cart2" => a.cart2 = Some(val("--cart2")?.into()),
+            "--floppy-a" => a.floppy[0] = Some(val("--floppy-a")?.into()),
+            "--floppy-b" => a.floppy[1] = Some(val("--floppy-b")?.into()),
+            "--save-disks" => a.save_disks = true,
+            "--headless" => a.headless = true,
+            "--frames" => {
+                a.frames = Some(
+                    val("--frames")?
+                        .parse()
+                        .map_err(|e| format!("--frames: {e}"))?,
+                )
+            }
+            "--screenshot" => a.screenshot = Some(val("--screenshot")?.into()),
+            "--scale" => {
+                a.scale = val("--scale")?
+                    .parse()
+                    .map_err(|e| format!("--scale: {e}"))?
+            }
+            "--trace" => a.trace = true,
+            "--trace-from" => {
+                a.trace_from = Some(
+                    val("--trace-from")?
+                        .parse()
+                        .map_err(|e| format!("--trace-from: {e}"))?,
+                )
+            }
+            "--io-log" => a.io_log = true,
+            "--gcp-log" => a.gcp_log = true,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+        }
+    }
+    if a.bios.is_none() && a.rom_dir.is_none() {
+        return Err(format!("no ROMs given\n\n{USAGE}"));
+    }
+    Ok(a)
+}
+
+fn host_rtc() -> Rtc {
+    let t = Local::now();
+    Rtc {
+        sec: t.second() as u8,
+        min: t.minute() as u8,
+        hour: t.hour() as u8,
+        dow: t.weekday().num_days_from_sunday() as u8 + 1,
+        day: t.day() as u8,
+        month: t.month() as u8,
+        year: (t.year() % 100) as u8,
+    }
+}
+
+pub fn save_png(path: &std::path::Path, frame: &[u32]) -> std::io::Result<()> {
+    let f = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), H_VIS as u32, V_VIS as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().map_err(std::io::Error::other)?;
+    let data: Vec<u8> = frame
+        .iter()
+        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+        .collect();
+    w.write_image_data(&data).map_err(std::io::Error::other)
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let roms = match (&args.bios, &args.rom_dir) {
+        (Some(p), _) => RomSet::from_boot_rom(p),
+        (None, Some(d)) => RomSet::from_dir(d, args.model == Model::Mindset2),
+        _ => unreachable!(),
+    }
+    .map_err(|e| e.to_string())?;
+
+    let cfg = Config {
+        model: args.model,
+        stereo: args.stereo,
+    };
+    let mut m = Machine::new(&roms, &cfg);
+    m.trace = args.trace;
+    m.board.io_log = args.io_log;
+    m.board.gcp.log = args.gcp_log;
+    m.board.rtc = Some(host_rtc());
+    if let Some(p) = &args.nvram {
+        if let Ok(d) = std::fs::read(p) {
+            if d.len() >= 32 {
+                let mut nv = [0u8; 32];
+                nv.copy_from_slice(&d[..32]);
+                m.board.sys_nvram = Some(nv);
+            }
+        }
+    }
+    for (path, slot) in [(&args.cart1, 1), (&args.cart2, 2)] {
+        if let Some(p) = path {
+            let d = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if slot == 1 {
+                m.board.cart1 = Some(d);
+            } else {
+                m.board.cart2 = Some(d);
+            }
+        }
+    }
+    for (i, p) in args.floppy.iter().enumerate() {
+        if let Some(p) = p {
+            let d = mindset::fdc::Disk::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            eprintln!(
+                "{}: {} ({}x{}x{}{}{})",
+                if i == 0 { "A" } else { "B" },
+                p.display(),
+                d.cyls,
+                d.heads,
+                d.spt,
+                if d.trk0_spt10 { ", track 0 x10" } else { "" },
+                if d.trk40_key { ", track 40 key" } else { "" }
+            );
+            m.board.fdc.drives[i] = Some(d);
+        }
+    }
+    eprintln!(
+        "Mindset {}: {} KB RAM, {} KB VRAM, {} KB BIOS",
+        if m.board.bios_64k {
+            "II (M1500)"
+        } else {
+            "M1001"
+        },
+        if m.board.ram_512k { 512 } else { 256 },
+        if m.board.vram_128k { 128 } else { 32 },
+        roms.bios.len() / 1024
+    );
+
+    let start = Instant::now();
+    if args.headless {
+        let frames = args.frames.unwrap_or(300);
+        for f in 0..frames {
+            if args.trace_from == Some(f) {
+                m.trace = true;
+            }
+            m.run_frame();
+        }
+    } else {
+        #[cfg(feature = "window")]
+        window::run(&mut m, args.scale, args.frames)?;
+        #[cfg(not(feature = "window"))]
+        return Err("built without the `window` feature; use --headless".into());
+    }
+    let wall = start.elapsed().as_secs_f64();
+    let emu = m.now() as f64 / TU_PER_SEC as f64;
+    eprintln!(
+        "{:.2} s emulated in {:.2} s ({:.0}% speed), {} frames, {} instructions, CS:IP={:04X}:{:04X}{}",
+        emu,
+        wall,
+        100.0 * emu / wall.max(1e-9),
+        m.now() / TU_FRAME,
+        m.cpu.cpu.instructions,
+        m.cpu.cpu.sregs[1],
+        m.cpu.cpu.ip,
+        if m.cpu.cpu.halted { " (HLT)" } else { "" }
+    );
+    let (y, g, r) = m.board.leds();
+    eprintln!(
+        "LEDs: yellow={y} green={g} red={r}; GCP blits: {}",
+        m.board.gcp.blits
+    );
+
+    if let Some(p) = &args.screenshot {
+        save_png(p, m.frame()).map_err(|e| format!("{}: {e}", p.display()))?;
+        eprintln!("saved {}", p.display());
+    }
+    if args.save_disks {
+        for (i, p) in args.floppy.iter().enumerate() {
+            if let (Some(p), Some(d)) = (p, &m.board.fdc.drives[i]) {
+                if d.dirty && !d.write_protect {
+                    std::fs::write(p, &d.data).map_err(|e| format!("{}: {e}", p.display()))?;
+                    eprintln!("wrote {}", p.display());
+                }
+            }
+        }
+    }
+    if let Some(p) = &args.nvram {
+        std::fs::write(p, m.board.sys_nvram_snapshot())
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

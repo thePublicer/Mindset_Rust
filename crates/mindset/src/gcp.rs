@@ -1,0 +1,292 @@
+//! Graphics Co-Processor (blitter), triggered by an I/O write to 0x8300.
+//!
+//! Ported from `Mindset_MiSTer/rtl/mindset_gcp.sv` (MAME `mindset.cpp`):
+//! reads the mailbox at 0xBFD76/78/7A, executes the 14-word big-endian
+//! descriptor for global modes 0x0005/0x0101 (pattern fill, fast word
+//! copy, or general bit-shifted ROP blit with masks and transparency),
+//! then ORs 0x0700 into the status word at 0xBFD74.
+//!
+//! The blit runs to completion before the triggering OUT finishes (the
+//! RTL holds the I/O acknowledge, MAME runs it synchronously).
+
+/// Raw (CPU little-endian) 16-bit memory access at any byte address.
+pub trait GcpMem {
+    fn rd(&mut self, addr: u32) -> u16;
+    fn wr(&mut self, addr: u32, v: u16);
+}
+
+#[inline]
+fn sw(v: u16) -> u16 {
+    v.swap_bytes()
+}
+
+#[inline]
+fn low_mask(k: u32) -> u16 {
+    ((1u32 << k) - 1) as u16
+}
+
+#[inline]
+fn phys(seg: u16, off: u16) -> u32 {
+    (((seg as u32) << 4) + off as u32) & 0xFFFFF
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Packet {
+    pub mode: u16,
+    pub src_adr: u16,
+    pub src_sft: u16,
+    pub dst_adr: u16,
+    pub dst_sft: u16,
+    pub width: u16,
+    pub height: u16,
+    pub sy: u16,
+    pub dy: u16,
+    pub rmask: u16,
+    pub src_seg: u16,
+    pub dst_seg: u16,
+    pub wmask: u16,
+    pub kmask: u16,
+}
+
+#[derive(Default)]
+pub struct Gcp {
+    pub log: bool,
+    pub blits: u64,
+}
+
+impl Gcp {
+    /// Run one GCP command. Returns the number of 16-bit memory
+    /// operations performed (used to model bus occupancy).
+    pub fn trigger<M: GcpMem>(&mut self, m: &mut M) -> u32 {
+        let mut ops = 0u32;
+        let rd = |m: &mut M, a: u32, ops: &mut u32| {
+            *ops += 1;
+            m.rd(a)
+        };
+        let global_mode = sw(rd(m, 0xBFD76, &mut ops));
+        let packet_adr = sw(rd(m, 0xBFD78, &mut ops));
+        let packet_seg = sw(rd(m, 0xBFD7A, &mut ops));
+        if global_mode == 0x0005 || global_mode == 0x0101 {
+            let mut w = [0u16; 14];
+            for (i, slot) in w.iter_mut().enumerate() {
+                *slot = sw(rd(
+                    m,
+                    phys(packet_seg, packet_adr.wrapping_add(2 * i as u16)),
+                    &mut ops,
+                ));
+            }
+            let p = Packet {
+                mode: w[0],
+                src_adr: w[1],
+                src_sft: w[2],
+                dst_adr: w[3],
+                dst_sft: w[4],
+                width: w[5],
+                height: w[6],
+                sy: w[7],
+                dy: w[8],
+                rmask: w[9],
+                src_seg: w[10],
+                dst_seg: w[11],
+                wmask: w[12],
+                kmask: w[13],
+            };
+            if self.log {
+                eprintln!(
+                    "GCP: gmode={global_mode:04X} pkt={packet_seg:04X}:{packet_adr:04X} {p:04X?}"
+                );
+            }
+            ops += self.blit(m, &p);
+            self.blits += 1;
+        } else if self.log {
+            eprintln!(
+                "GCP: gmode={global_mode:04X} pkt={packet_seg:04X}:{packet_adr:04X} (unhandled)"
+            );
+        }
+        let st = m.rd(0xBFD74) | 0x0700;
+        m.wr(0xBFD74, st);
+        ops + 2
+    }
+
+    fn blit<M: GcpMem>(&mut self, m: &mut M, p: &Packet) -> u32 {
+        let mut ops = 0u32;
+        if p.mode & (1 << 9) != 0 {
+            // Pattern fill: copy one raw word width/2 times.
+            let n = p.width >> 1;
+            let mut dst = p.dst_adr;
+            for _ in 0..n {
+                let t = m.rd(phys(p.src_seg, p.src_adr));
+                m.wr(phys(p.dst_seg, dst), t);
+                dst = dst.wrapping_add(2);
+                ops += 2;
+            }
+            return ops;
+        }
+        if p.mode & (1 << 14) != 0 {
+            // Fast word copy.
+            let nw = ((p.width as u32 + 15) >> 4) as u16;
+            if p.height == 0 || nw == 0 {
+                return 0;
+            }
+            let (mut sa, mut da) = (p.src_adr, p.dst_adr);
+            for _ in 0..p.height {
+                let (mut sc, mut dc) = (sa, da);
+                for _ in 0..nw {
+                    let t = m.rd(phys(p.src_seg, sc));
+                    m.wr(phys(p.dst_seg, dc), t);
+                    sc = sc.wrapping_add(2);
+                    dc = dc.wrapping_add(2);
+                    ops += 2;
+                }
+                sa = sa.wrapping_add(p.sy);
+                da = da.wrapping_add(p.dy);
+            }
+            return ops;
+        }
+
+        // General bit-shifted ROP blit.
+        let dsft = (p.dst_sft & 15) as u32;
+        let wrot = (((p.wmask as u32) << 16 | p.wmask as u32) >> (15 - dsft)) as u16;
+        let awmask = wrot;
+        let sft_p1 = dsft + 1;
+        let (swmask, mwmask, ewmask);
+        if p.dst_sft >= p.width {
+            let end_k = ((dsft as u16).wrapping_sub(p.width & 15) & 15) as u32 + 1;
+            swmask = low_mask(sft_p1) & !low_mask(end_k) & awmask;
+            mwmask = awmask;
+            ewmask = swmask;
+        } else {
+            let end_k = ((dsft as u16).wrapping_sub(p.width & 15).wrapping_add(1) & 15) as u32;
+            swmask = low_mask(sft_p1) & awmask;
+            mwmask = awmask;
+            ewmask = !low_mask(end_k) & awmask;
+        }
+        let preload = p.dst_sft > p.src_sft;
+        let shift_r = ((p.src_sft & 15) as u32).wrapping_sub(dsft) & 15;
+        let nw = ((p.width as u32 + (15 - dsft) + 15) >> 4) as u16;
+        if p.height == 0 || nw == 0 {
+            return 0;
+        }
+        let src_inc = p.mode & (1 << 8) != 0;
+        let rop = (p.mode >> 2) & 7;
+        let transparent = p.mode & (1 << 6) != 0;
+        let bpp = (p.mode >> 11) & 3;
+
+        let (mut sa, mut da) = (p.src_adr, p.dst_adr);
+        for _ in 0..p.height {
+            let (mut sc, mut dc) = (sa, da);
+            let mut cmask = swmask;
+            let mut prev: u16 = 0;
+            if preload {
+                prev = sw(m.rd(phys(p.src_seg, sc)));
+                ops += 1;
+                if src_inc {
+                    sc = sc.wrapping_add(2);
+                }
+            }
+            let mut wc = nw;
+            loop {
+                let cur = sw(m.rd(phys(p.src_seg, sc)));
+                let shifted = ((((prev as u32) << 16) | cur as u32) >> shift_r) as u16;
+                prev = cur;
+                let s = shifted & p.rmask;
+                let dst = sw(m.rd(phys(p.dst_seg, dc)));
+                let blend = match rop {
+                    0 => s,
+                    1 => s & dst,
+                    2 => s | dst,
+                    3 => s ^ dst,
+                    4 => !s,
+                    5 => !s & dst,
+                    6 => !s | dst,
+                    _ => !s ^ dst,
+                };
+                let eff = if transparent {
+                    cmask & tmask(s, bpp)
+                } else {
+                    cmask
+                };
+                m.wr(phys(p.dst_seg, dc), sw((dst & !eff) | (blend & eff)));
+                ops += 3;
+                if wc == 1 {
+                    break;
+                }
+                wc -= 1;
+                if src_inc {
+                    sc = sc.wrapping_add(2);
+                }
+                dc = dc.wrapping_add(2);
+                cmask = if wc == 1 { ewmask } else { mwmask };
+            }
+            if src_inc {
+                sa = sa.wrapping_add(p.sy);
+            }
+            da = da.wrapping_add(p.dy);
+        }
+        ops
+    }
+}
+
+/// Transparency mask: a pixel is opaque if any of its bits are set.
+fn tmask(s: u16, bpp: u16) -> u16 {
+    let (w, unit) = match bpp {
+        0 => return s,
+        1 => (2, 0b11u16),
+        2 => (4, 0xF),
+        _ => (8, 0xFF),
+    };
+    let mut out = 0;
+    let mut i = 0;
+    while i < 16 {
+        if (s >> i) & unit != 0 {
+            out |= unit << i;
+        }
+        i += w;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Flat(Vec<u8>);
+    impl GcpMem for Flat {
+        fn rd(&mut self, a: u32) -> u16 {
+            self.0[a as usize] as u16 | (self.0[a as usize + 1] as u16) << 8
+        }
+        fn wr(&mut self, a: u32, v: u16) {
+            self.0[a as usize] = v as u8;
+            self.0[a as usize + 1] = (v >> 8) as u8;
+        }
+    }
+
+    fn put_be(m: &mut Flat, a: usize, v: u16) {
+        m.0[a] = (v >> 8) as u8;
+        m.0[a + 1] = v as u8;
+    }
+
+    #[test]
+    fn aligned_copy_blit_sets_status() {
+        let mut m = Flat(vec![0; 0x100000]);
+        put_be(&mut m, 0xBFD76, 0x0005);
+        put_be(&mut m, 0xBFD78, 0x0000);
+        put_be(&mut m, 0xBFD7A, 0x1000); // packet at 0x10000
+                                         // mode=src inc (bit 8), ROP copy; 32 px wide, 1 row, shifts 15/15
+        let pkt = [
+            0x0100, 0x0000, 15, 0x0000, 15, 32, 1, 0, 0, 0xFFFF, 0x2000, 0x3000, 0xFFFF, 0,
+        ];
+        for (i, w) in pkt.iter().enumerate() {
+            put_be(&mut m, 0x10000 + 2 * i, *w);
+        }
+        m.0[0x20000..0x20004].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        Gcp::default().trigger(&mut m);
+        assert_eq!(&m.0[0x30000..0x30004], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(m.0[0xBFD75] & 0x07, 0x07);
+    }
+
+    #[test]
+    fn tmask_2bpp() {
+        assert_eq!(tmask(0b0100_0000_0000_0001, 1), 0b1100_0000_0000_0011);
+    }
+}

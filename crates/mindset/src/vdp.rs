@@ -1,0 +1,352 @@
+//! Video Display Processor (I/O 0x8320-0x8323).
+//!
+//! Ported from `Mindset_MiSTer/rtl/mindset_vdp.sv` (MAME `mindset.cpp`):
+//! 16-entry 9-bit palette, native 200/400-line and IBM-interleaved modes,
+//! 752x480 progressive raster (640x400 active window positioned by
+//! `screenpos`), VBlank (INT1) and scanline (INT2) interrupts.
+//!
+//! Rendering is done one raster line at a time at the end of that line,
+//! using the register/VRAM state at that moment.
+
+use crate::timing::{H_TOTAL, V_TOTAL};
+
+pub const H_VIS: usize = 752;
+pub const V_VIS: usize = 480;
+
+/// dx/dy lookup: ((screenpos >> 8) & 15) * (751 - 640) / 15 etc.
+const SCREEN_DX: [u16; 16] = [
+    0, 7, 14, 22, 29, 37, 44, 51, 59, 66, 74, 81, 88, 96, 103, 111,
+];
+const SCREEN_DY: [u16; 16] = [0, 5, 10, 16, 21, 26, 32, 37, 42, 48, 53, 58, 64, 69, 74, 80];
+
+pub struct Vdp {
+    pub dispctrl: u16,
+    screenpos_hi: u8,
+    intpos_y: u8,
+    intaddr: u16,
+    pub borderidx: u8,
+    pub genlock_ctrl: u16,
+    pal_genlock: u16,
+    /// {B[2:0], G[2:0], R[2:0]}
+    pub palette: [u16; 16],
+    /// Current raster line (0..525).
+    pub vcnt: u16,
+    /// 752x480 0x00RRGGBB framebuffer.
+    pub frame: Vec<u32>,
+    pub frames: u64,
+}
+
+impl Default for Vdp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vdp {
+    pub fn new() -> Self {
+        Vdp {
+            dispctrl: 0,
+            screenpos_hi: 0,
+            intpos_y: 0,
+            intaddr: 0,
+            borderidx: 0,
+            genlock_ctrl: 0,
+            pal_genlock: 0,
+            palette: [0; 16],
+            vcnt: 0,
+            frame: vec![0; H_VIS * V_VIS],
+            frames: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let frame = std::mem::take(&mut self.frame);
+        let frames = self.frames;
+        *self = Vdp::new();
+        self.frame = frame;
+        self.frames = frames;
+    }
+
+    fn bank_sel(&self) -> bool {
+        self.dispctrl & (1 << 14) != 0
+    }
+    fn ibm_mode(&self) -> bool {
+        self.dispctrl & (1 << 13) != 0
+    }
+    fn interleave(&self) -> bool {
+        self.dispctrl & (1 << 11) != 0
+    }
+    fn ppb_order(&self) -> u16 {
+        (self.dispctrl >> 9) & 3
+    }
+    fn large_pixels(&self) -> bool {
+        self.dispctrl & (1 << 8) != 0
+    }
+    fn rreg(&self) -> u16 {
+        (self.dispctrl >> 4) & 7
+    }
+    fn wreg(&self) -> u16 {
+        self.dispctrl & 7
+    }
+
+    /// Display-bank select (`wreg=5` bit 11): 0xB8000 vs 0xB0000 on 128 KB.
+    pub fn vram_bank_hi(&self) -> bool {
+        self.genlock_ctrl & (1 << 11) != 0
+    }
+
+    pub fn screen_dx(&self) -> u16 {
+        SCREEN_DX[(self.screenpos_hi & 15) as usize]
+    }
+    pub fn screen_dy(&self) -> u16 {
+        SCREEN_DY[(self.screenpos_hi >> 4) as usize]
+    }
+
+    fn calc_intaddr(&self, data: u16) -> u16 {
+        let lp = self.large_pixels();
+        let hi = (data >> 8) as u8;
+        let lo = data as u8;
+        let intx_div2: u16 = if lp {
+            159u8.wrapping_sub(hi) as u16
+        } else {
+            (159u8.wrapping_sub(hi) as u16) << 1
+        };
+        let inty = 199u8.wrapping_sub(lo) as u16;
+        let base = if self.ibm_mode() {
+            let x_off = if lp { intx_div2 >> 1 } else { intx_div2 >> 2 };
+            (inty & 1) * 0x2000 + (inty >> 1) * 80 + x_off
+        } else {
+            match self.ppb_order() {
+                2 => inty * 40 + if lp { intx_div2 >> 2 } else { intx_div2 >> 3 },
+                1 => inty * 80 + if lp { intx_div2 >> 1 } else { intx_div2 >> 2 },
+                _ => inty * 160 + if lp { intx_div2 } else { intx_div2 >> 1 },
+            }
+        };
+        let a = if self.bank_sel() {
+            base.wrapping_add(16000)
+        } else {
+            base
+        };
+        a & 0x7FFF
+    }
+
+    /// Raster line on which INT2 fires.
+    pub fn int_scanline(&self) -> u16 {
+        let inty = 199i16 - self.intpos_y as i16;
+        if (0..=199).contains(&inty) {
+            self.screen_dy() + (inty as u16) * 2
+        } else {
+            self.screen_dy() + 398
+        }
+    }
+
+    pub fn irq_vblank(&self) -> bool {
+        (V_VIS as u16..V_VIS as u16 + 3).contains(&self.vcnt)
+    }
+
+    pub fn irq_scanline(&self) -> bool {
+        self.vcnt == self.int_scanline()
+    }
+
+    /// I/O write. `ctrl` = address bit 1 (0x8322).
+    pub fn io_write(&mut self, ctrl: bool, sel: u8, data: u16) {
+        if ctrl {
+            if sel & 1 != 0 {
+                self.dispctrl = (self.dispctrl & 0xFF00) | (data & 0x00FF);
+            }
+            if sel & 2 != 0 {
+                self.dispctrl = (self.dispctrl & 0x00FF) | (data & 0xFF00);
+            }
+            return;
+        }
+        match self.wreg() {
+            0 => self.screenpos_hi = (data >> 8) as u8,
+            1 => self.borderidx = ((data >> 8) & 15) as u8,
+            2 => {
+                self.intpos_y = data as u8;
+                self.intaddr = self.calc_intaddr(data);
+            }
+            4 => {
+                let sw = ((data & 3) << 8) | (data >> 8);
+                let i = self.borderidx as usize;
+                self.palette[i] = sw & 0x1FF;
+                if sw & 0x200 != 0 {
+                    self.pal_genlock |= 1 << i;
+                } else {
+                    self.pal_genlock &= !(1 << i);
+                }
+                self.borderidx = (self.borderidx + 1) & 15;
+            }
+            5 => {
+                if sel & 1 != 0 {
+                    self.genlock_ctrl = (self.genlock_ctrl & 0xFF00) | (data & 0x00FF);
+                }
+                if sel & 2 != 0 {
+                    self.genlock_ctrl = (self.genlock_ctrl & 0x00FF) | (data & 0xFF00);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Word index in the 64K-word VRAM array for VDP port B address `a14`.
+    pub fn scan_word(&self, vram_128k: bool, a14: u16) -> usize {
+        let bank = if vram_128k { self.vram_bank_hi() } else { true };
+        0x8000 | (bank as usize) << 14 | (a14 as usize & 0x3FFF)
+    }
+
+    /// I/O read. `vram` is the full 128 KB VRAM (byte array).
+    pub fn io_read(&mut self, ctrl: bool, vram: &[u8], vram_128k: bool) -> u16 {
+        if ctrl {
+            return self.dispctrl;
+        }
+        match self.rreg() {
+            1 => {
+                let w = self.scan_word(vram_128k, self.intaddr >> 1) * 2;
+                let word = vram[w] as u16 | (vram[w + 1] as u16) << 8;
+                let v12 = if self.intaddr & 1 != 0 {
+                    word >> 8
+                } else {
+                    word & 0x0FFF
+                };
+                let vs = v12 << 4;
+                vs.swap_bytes()
+            }
+            5 => self.genlock_ctrl | 0x0080,
+            _ => 0,
+        }
+    }
+
+    fn rgb(&self, idx: u8) -> u32 {
+        let p = self.palette[idx as usize & 15] as u32;
+        let ex = |c: u32| (c << 5) | (c << 2) | (c >> 1);
+        let r = ex(p & 7);
+        let g = ex((p >> 3) & 7);
+        let b = ex((p >> 6) & 7);
+        (r << 16) | (g << 8) | b
+    }
+
+    /// Render the current raster line into the framebuffer, then advance
+    /// to the next line. Returns true when a new frame starts.
+    pub fn end_line(&mut self, vram: &[u8], vram_128k: bool) -> bool {
+        let v = self.vcnt as usize;
+        if v < V_VIS {
+            self.render_line(v, vram, vram_128k);
+        }
+        self.vcnt += 1;
+        if self.vcnt as u64 == V_TOTAL {
+            self.vcnt = 0;
+            self.frames += 1;
+            return true;
+        }
+        false
+    }
+
+    fn render_line(&mut self, v: usize, vram: &[u8], vram_128k: bool) {
+        let dx = self.screen_dx() as usize;
+        let dy = self.screen_dy() as usize;
+        let border = self.rgb(self.borderidx);
+        let row = v * H_VIS;
+        let active_row = v >= dy && v < dy + 400;
+        let ay = v.wrapping_sub(dy);
+        let ay_half = ay >> 1;
+        let bank_base: usize = if self.bank_sel() { 8000 } else { 0 };
+        let base_word = self.scan_word(vram_128k, 0);
+        let rd = |a14: usize| -> u16 {
+            let w = (base_word | (a14 & 0x3FFF)) * 2;
+            // Byte-swapped: even byte holds the leftmost pixels.
+            ((vram[w] as u16) << 8) | vram[w + 1] as u16
+        };
+        // (row word offset, pixel mode, x-unit is half-res?)
+        // mode: 0=4bpp, 1=2bpp{0,1,4,5}, 2=2bpp{0,4,8,12}, 3=1bpp{0,1}, 4=1bpp{0,4}, 5=black
+        let lp = self.large_pixels();
+        let (row_off, mode): (usize, u8) = if self.ibm_mode() {
+            let r = (ay_half & 1) * 4096 + (ay_half >> 1) * 40;
+            (r, if lp { 1 } else { 4 })
+        } else if lp {
+            match (self.interleave(), self.ppb_order()) {
+                (false, 0) => (ay_half * 80, 0),
+                (false, 1) => (ay_half * 40, 1),
+                (false, 2) => (ay_half * 20, 3),
+                (true, 0) => (ay * 80, 0),
+                (true, 1) => (ay * 40, 1),
+                _ => (0, 5),
+            }
+        } else {
+            match (self.interleave(), self.ppb_order()) {
+                (false, 0) => (ay_half * 80, 2),
+                (false, 1) => (ay_half * 40, 4),
+                (true, _) => (ay * 40, 4),
+                _ => (0, 5),
+            }
+        };
+        let row_off = bank_base + row_off;
+        let pal: [u32; 16] = std::array::from_fn(|i| self.rgb(i as u8));
+        let line = &mut self.frame[row..row + H_VIS];
+        for (h, out) in line.iter_mut().enumerate() {
+            let px = if active_row && h >= dx && h < dx + 640 {
+                let ax = h - dx;
+                let axh = ax >> 1;
+                match mode {
+                    0 => {
+                        let w = rd(row_off + (axh >> 2));
+                        let sub = axh & 3;
+                        pal[((w >> (12 - 4 * sub)) & 15) as usize]
+                    }
+                    1 | 2 => {
+                        let (word, sub) = if mode == 1 && lp {
+                            (axh >> 3, axh & 7)
+                        } else {
+                            (ax >> 3, ax & 7)
+                        };
+                        let w = rd(row_off + word);
+                        let p2 = ((w >> (14 - 2 * sub)) & 3) as u8;
+                        if mode == 1 {
+                            pal[[0, 1, 4, 5][p2 as usize]]
+                        } else {
+                            pal[(p2 << 2) as usize]
+                        }
+                    }
+                    3 => {
+                        let w = rd(row_off + (axh >> 4));
+                        pal[((w >> (15 - (axh & 15))) & 1) as usize]
+                    }
+                    4 => {
+                        let w = rd(row_off + (ax >> 4));
+                        pal[if (w >> (15 - (ax & 15))) & 1 != 0 {
+                            4
+                        } else {
+                            0
+                        }]
+                    }
+                    _ => 0,
+                }
+            } else {
+                border
+            };
+            *out = px;
+        }
+        let _ = H_TOTAL;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_write_autoincrements() {
+        let mut v = Vdp::new();
+        v.io_write(true, 3, 0x0001); // wreg = 1
+        v.io_write(false, 3, 0x0300); // borderidx = 3
+        v.io_write(true, 3, 0x0004); // wreg = 4
+        v.io_write(false, 3, 0x0701); // sw = 1_0000_0111 -> B=4 R=7
+        assert_eq!(v.palette[3], 0x107);
+        assert_eq!(v.borderidx, 4);
+    }
+
+    #[test]
+    fn int_scanline_default() {
+        let v = Vdp::new();
+        assert_eq!(v.int_scanline(), 398);
+    }
+}

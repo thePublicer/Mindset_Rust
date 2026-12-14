@@ -1,0 +1,5 @@
+- The reference implementation is the FPGA core at `../Mindset_MiSTer` (`rtl/*.sv`); port behaviour from it rather than guessing, and note deliberate deviations in `docs/ACCURACY.md`.
+- Rust is installed via Homebrew's keg-only `rustup`; use `export PATH=/opt/homebrew/opt/rustup/bin:$PATH` before `cargo` if it is not on PATH.
+- ROMs and disk images never go in the repo (`.gitignore` blocks `*.rom`, `*.img`, `*.imd`, etc.); the user's copies live in `../Mindset_MiSTer/secret/` and `../mindset-c/mindset_examples/Mindset_software/`.
+- Regression check: `mindset --bios <boot.rom> --floppy-a dos.imd --headless --frames 1800` reaches the MS-DOS prompt; runs are deterministic, so the printed instruction count should only change when behaviour changes.
+- `cargo run --release -p mindset --example probe -- <boot.rom> [frames]` prints per-frame MCU/IRQ state for debugging hangs.

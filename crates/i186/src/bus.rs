@@ -1,0 +1,34 @@
+//! The 80186 external 16-bit bus.
+//!
+//! The bus is word-oriented, like the real chip: every access names an
+//! even address plus byte lanes, and odd-addressed word transfers are split
+//! by the CPU into two byte cycles. Devices that only decode the low lane
+//! (most Mindset I/O) therefore see exactly what the hardware sees.
+
+/// Byte-lane enables: bit 0 = low byte (D7..D0, even address),
+/// bit 1 = high byte (D15..D8, odd address).
+pub type ByteSel = u8;
+pub const LO: ByteSel = 0b01;
+pub const HI: ByteSel = 0b10;
+pub const WORD: ByteSel = 0b11;
+
+pub trait Bus {
+    /// Memory read. `addr` is a 20-bit even byte address.
+    fn mem_read(&mut self, addr: u32, sel: ByteSel) -> u16;
+    /// Memory write. Only the lanes in `sel` are valid.
+    fn mem_write(&mut self, addr: u32, sel: ByteSel, data: u16);
+    /// I/O read. `port` is an even port address.
+    fn io_read(&mut self, port: u16, sel: ByteSel) -> u16;
+    /// I/O write. Only the lanes in `sel` are valid.
+    fn io_write(&mut self, port: u16, sel: ByteSel, data: u16);
+    /// Extra wait-state clocks for an access to `addr` (default: none).
+    fn mem_wait(&self, _addr: u32) -> u32 {
+        0
+    }
+    /// Clocks the CPU was held off the bus during the last step by
+    /// another bus master that completes synchronously (e.g. a blitter
+    /// that holds the I/O acknowledge). Read-and-clear.
+    fn take_stall(&mut self) -> u32 {
+        0
+    }
+}

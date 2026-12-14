@@ -1,0 +1,899 @@
+//! Mindset floppy board: Intel i8272A (uPD765A) + DMA glue
+//! (I/O 0x8050-0x8062), ported from `Mindset_MiSTer/rtl/i8272_fdc.sv`.
+//!
+//! Register map (MAME `mindset.cpp`):
+//!   0x8050 W  control: bit2 one-shot FDC reset, bit1 motor, bit0 drive
+//!   0x8054 RW DMA data port (decrements the DMA count; TC when it is 0)
+//!   0x8058 W  DMA terminal count (N-1 transfers before TC)
+//!   0x805C R  clear latched FDC interrupt
+//!   0x8060 R  main status register
+//!   0x8062 RW command / non-DMA data / result FIFO
+//!
+//! Differences from the RTL, chosen for accuracy: data bytes are paced at
+//! the 250 kbit/s MFM rate (32 us/byte) instead of as fast as the bus
+//! allows. Rotational latency and head-settle time are not modelled yet.
+
+use crate::timing::TU_PER_SEC;
+
+const US: u64 = TU_PER_SEC / 1_000_000;
+const RESET_DELAY: u64 = 100 * US;
+const SEEK_DELAY: u64 = 100 * US;
+const ID_DELAY: u64 = 50 * US;
+/// One MFM byte at 250 kbit/s.
+const BYTE_TIME: u64 = 32 * US;
+
+/// A mounted disk image, flattened to 512-byte sectors.
+#[derive(Clone)]
+pub struct Disk {
+    pub data: Vec<u8>,
+    pub cyls: u8,
+    pub heads: u8,
+    pub spt: u8,
+    /// Vyper single-sided format: track 0 has 10 sectors (+ sector 12).
+    pub trk0_spt10: bool,
+    /// GW-BASIC key: C=40, R=0x90 sectors stored at LBA 720/721.
+    pub trk40_key: bool,
+    pub write_protect: bool,
+    pub dirty: bool,
+}
+
+impl Disk {
+    /// Raw sector image, geometry from its size (table from the RTL).
+    pub fn from_raw(data: Vec<u8>) -> Disk {
+        let (cyls, heads, spt, t0, t40) = match data.len() {
+            163_840 => (40, 1, 8, false, false),
+            184_320 => (40, 1, 9, false, false),
+            161_792 | 166_400 | 171_008 | 175_616 | 180_224 | 184_832 | 189_440 => {
+                (42, 1, 9, true, false)
+            }
+            204_800 => (40, 1, 10, false, false),
+            327_680 => (40, 2, 8, false, false),
+            368_640 => (40, 2, 9, false, false),
+            369_664 => (40, 2, 9, false, true),
+            737_280 => (80, 2, 9, false, false),
+            1_228_800 => (80, 2, 15, false, false),
+            1_474_560 => (80, 2, 18, false, false),
+            n if n < 262_144 => (42, 1, 9, false, false),
+            _ => (40, 2, 9, false, false),
+        };
+        Disk {
+            data,
+            cyls,
+            heads,
+            spt,
+            trk0_spt10: t0,
+            trk40_key: t40,
+            write_protect: false,
+            dirty: false,
+        }
+    }
+
+    /// Decode an ImageDisk (.IMD) file (port of the simulator's decoder).
+    pub fn from_imd(imd: &[u8]) -> Option<Disk> {
+        if imd.len() < 5 || &imd[..4] != b"IMD " {
+            return None;
+        }
+        let mut pos = imd.iter().position(|&b| b == 0x1A)? + 1;
+        struct Sec {
+            cyl: u8,
+            head: u8,
+            sec: u8,
+            data: Vec<u8>,
+        }
+        let mut secs = Vec::new();
+        let (mut max_cyl, mut max_head, mut trk0_spt, mut other_spt) = (0u8, 0u8, 0u8, 0u8);
+        let mut has_key = false;
+        while pos + 5 <= imd.len() {
+            let cyl = imd[pos + 1];
+            let hb = imd[pos + 2];
+            let nsec = imd[pos + 3] as usize;
+            let ssize = imd[pos + 4];
+            pos += 5;
+            let head = hb & 0x3F;
+            let sec_bytes = if ssize <= 6 { 128usize << ssize } else { 512 };
+            if pos + nsec > imd.len() {
+                break;
+            }
+            let smap = imd[pos..pos + nsec].to_vec();
+            pos += nsec;
+            if hb & 0x80 != 0 {
+                pos += nsec;
+            }
+            if hb & 0x40 != 0 {
+                pos += nsec;
+            }
+            if nsec >= 8 {
+                max_cyl = max_cyl.max(cyl);
+                max_head = max_head.max(head);
+            }
+            if cyl == 0 && head == 0 {
+                trk0_spt = trk0_spt.max(nsec as u8);
+            } else if nsec >= 8 {
+                other_spt = other_spt.max(nsec as u8);
+            }
+            if cyl == 40 && head < 2 && nsec == 1 && smap[0] == 0x90 && sec_bytes == 512 {
+                has_key = true;
+            }
+            for &id in smap.iter() {
+                if pos >= imd.len() {
+                    break;
+                }
+                let st = imd[pos];
+                pos += 1;
+                let buf = match st {
+                    0 => vec![0; sec_bytes],
+                    1 | 3 | 5 | 7 => {
+                        if pos + sec_bytes > imd.len() {
+                            break;
+                        }
+                        pos += sec_bytes;
+                        imd[pos - sec_bytes..pos].to_vec()
+                    }
+                    2 | 4 | 6 | 8 => {
+                        let f = *imd.get(pos)?;
+                        pos += 1;
+                        vec![f; sec_bytes]
+                    }
+                    _ => break,
+                };
+                secs.push(Sec {
+                    cyl,
+                    head,
+                    sec: id,
+                    data: buf,
+                });
+            }
+        }
+        let cyls: u8 = if max_cyl >= 44 { 80 } else { 40 };
+        let heads: u8 = if max_head > 0 { 2 } else { 1 };
+        let vyper = heads == 1 && trk0_spt == 10 && other_spt == 9;
+        let spt: u8 = if vyper {
+            9
+        } else if other_spt > 0 {
+            other_spt
+        } else if trk0_spt > 0 {
+            trk0_spt
+        } else {
+            9
+        };
+        let key = cyls == 40 && heads == 2 && spt == 9 && has_key;
+        let total =
+            cyls as usize * heads as usize * spt as usize + vyper as usize + 2 * key as usize;
+        let mut raw = vec![0xF6u8; total * 512];
+        for s in &secs {
+            if key && s.cyl == 40 && s.head < 2 && s.sec == 0x90 {
+                let dst = (720 + s.head as usize) * 512;
+                let n = s.data.len().min(512);
+                raw[dst..dst + n].copy_from_slice(&s.data[..n]);
+                continue;
+            }
+            if s.sec == 0 || s.cyl >= cyls || s.head >= heads {
+                continue;
+            }
+            let track = s.cyl as usize * heads as usize + s.head as usize;
+            let mut id = s.sec;
+            if id & 0x80 != 0 && (1..=spt).contains(&(id & 0x7F)) {
+                id &= 0x7F;
+            }
+            let max = if vyper && track == 0 {
+                10
+            } else {
+                spt as usize
+            };
+            let ofs = if vyper && track == 0 && s.sec == 12 {
+                9
+            } else {
+                id as usize - 1
+            };
+            if ofs >= max {
+                continue;
+            }
+            let mut lba = track * spt as usize + ofs;
+            if vyper && track != 0 {
+                lba += 1;
+            }
+            let dst = lba * 512;
+            let n = s.data.len().min(512);
+            if dst + n <= raw.len() {
+                raw[dst..dst + n].copy_from_slice(&s.data[..n]);
+            }
+        }
+        Some(Disk {
+            data: raw,
+            cyls: if vyper { 42 } else { cyls },
+            heads,
+            spt,
+            trk0_spt10: vyper,
+            trk40_key: key,
+            write_protect: true, // IMD images are not written back
+            dirty: false,
+        })
+    }
+
+    pub fn load(path: &std::path::Path) -> std::io::Result<Disk> {
+        let d = std::fs::read(path)?;
+        if let Some(disk) = Disk::from_imd(&d) {
+            return Ok(disk);
+        }
+        Ok(Disk::from_raw(d))
+    }
+
+    fn sec_valid(&self, c: u8, h: u8, r: u8) -> bool {
+        if self.trk40_key && c == 40 && h < self.heads && r == 0x90 {
+            return true;
+        }
+        let t0 = self.trk0_spt10 && c == 0 && h == 0;
+        let highbit = c == 0 && h == 0 && self.heads == 1 && self.spt == 8 && r & 0x80 != 0;
+        let max_r = if t0 { 10 } else { self.spt };
+        let r_eff = if highbit { r & 0x7F } else { r };
+        if c >= self.cyls || h >= self.heads || r_eff == 0 {
+            return false;
+        }
+        r_eff <= max_r || (t0 && r == 12)
+    }
+
+    fn lba(&self, c: u8, h: u8, r: u8) -> usize {
+        if self.trk40_key && c == 40 && r == 0x90 {
+            return 720 + h as usize;
+        }
+        let track = c as usize * self.heads as usize + h as usize;
+        let highbit = track == 0 && self.heads == 1 && self.spt == 8 && r & 0x80 != 0;
+        let r_eff = if highbit { r & 0x7F } else { r };
+        let ofs = if self.trk0_spt10 && track == 0 && r == 12 {
+            9
+        } else {
+            (r_eff as usize).wrapping_sub(1)
+        };
+        let mut lin = track * self.spt as usize + ofs;
+        if self.trk0_spt10 && track != 0 {
+            lin += 1;
+        }
+        lin
+    }
+
+    fn read_sector(&self, lba: usize, buf: &mut [u8; 512]) {
+        let o = lba * 512;
+        if o + 512 <= self.data.len() {
+            buf.copy_from_slice(&self.data[o..o + 512]);
+        } else {
+            buf.fill(0);
+        }
+    }
+
+    fn write_sector(&mut self, lba: usize, buf: &[u8; 512]) {
+        let o = lba * 512;
+        if o + 512 <= self.data.len() {
+            self.data[o..o + 512].copy_from_slice(buf);
+            self.dirty = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum St {
+    Idle,
+    CmdArg,
+    IdWait,
+    RdXfer,
+    WrXfer,
+    FmtId,
+    Result,
+}
+
+pub struct Fdc {
+    pub drives: [Option<Disk>; 2],
+    /// Latched interrupt (rising edge of INTRQ) -> INT0 and System MCU T1.
+    pub int: bool,
+    intrq: bool,
+    pub drq: bool,
+    pub motor: [bool; 2],
+    dma_count: u16,
+    non_dma: bool,
+
+    st: St,
+    op: u8,
+    mt: bool,
+    args: [u8; 8],
+    nargs: usize,
+    argi: usize,
+    res: [u8; 7],
+    res_n: usize,
+    res_i: usize,
+
+    pcn: [u8; 4],
+    busy: u8,
+    seek_pend: u8,
+    seek_st0: [u8; 4],
+
+    cur_us: u8,
+    cur_hd: u8,
+    cur_c: u8,
+    cur_h: u8,
+    cur_r: u8,
+    cur_n: u8,
+    eot: u8,
+    sec_len: usize,
+    byte_i: usize,
+    tc_latched: bool,
+    fmt_sc: u8,
+    fmt_fill: u8,
+    fmt_idx: u8,
+    fmt_pos: u8,
+    buf: [u8; 512],
+
+    now: u64,
+    reset_at: Option<u64>,
+    seek_at: Option<(u64, u8, u8, u8)>,
+    id_at: Option<u64>,
+    /// Earliest time the next data byte is available (MFM pacing).
+    byte_ready_at: u64,
+}
+
+impl Default for Fdc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fdc {
+    pub fn new() -> Self {
+        Fdc {
+            drives: [None, None],
+            int: false,
+            intrq: false,
+            drq: false,
+            motor: [false; 2],
+            dma_count: 0,
+            non_dma: false,
+            st: St::Idle,
+            op: 0,
+            mt: false,
+            args: [0; 8],
+            nargs: 0,
+            argi: 0,
+            res: [0; 7],
+            res_n: 0,
+            res_i: 0,
+            pcn: [0; 4],
+            busy: 0,
+            seek_pend: 0,
+            seek_st0: [0; 4],
+            cur_us: 0,
+            cur_hd: 0,
+            cur_c: 0,
+            cur_h: 0,
+            cur_r: 1,
+            cur_n: 2,
+            eot: 9,
+            sec_len: 512,
+            byte_i: 0,
+            tc_latched: false,
+            fmt_sc: 9,
+            fmt_fill: 0xF6,
+            fmt_idx: 0,
+            fmt_pos: 0,
+            buf: [0; 512],
+            now: 0,
+            reset_at: None,
+            seek_at: None,
+            id_at: None,
+            byte_ready_at: 0,
+        }
+    }
+
+    /// Board reset (disks stay mounted).
+    pub fn reset(&mut self) {
+        let drives = std::mem::take(&mut self.drives);
+        *self = Fdc::new();
+        self.drives = drives;
+    }
+
+    fn set_intrq(&mut self, v: bool) {
+        if v && !self.intrq {
+            self.int = true;
+        }
+        self.intrq = v;
+    }
+
+    fn sw_reset(&mut self) {
+        self.st = St::Idle;
+        self.set_intrq(false);
+        self.non_dma = false;
+        self.pcn = [0; 4];
+        self.seek_st0 = [0; 4];
+        self.busy = 0;
+        self.seek_pend = 0;
+        self.seek_at = None;
+        self.id_at = None;
+        self.tc_latched = false;
+        self.reset_at = Some(self.now + RESET_DELAY);
+    }
+
+    /// Process timed events up to `t`.
+    pub fn run_until(&mut self, t: u64) {
+        self.now = t;
+        if let Some(at) = self.reset_at {
+            if t >= at && self.st == St::Idle {
+                self.reset_at = None;
+                for i in 0..4 {
+                    self.seek_st0[i] = 0xC0 | i as u8;
+                }
+                self.seek_pend = 0xF;
+                self.set_intrq(true);
+            }
+        }
+        if let Some((at, us, pcn, st0)) = self.seek_at {
+            if t >= at {
+                self.seek_at = None;
+                self.pcn[us as usize] = pcn;
+                self.seek_st0[us as usize] = st0;
+                self.seek_pend |= 1 << us;
+                self.set_intrq(true);
+            }
+        }
+        if let Some(at) = self.id_at {
+            if t >= at {
+                self.id_at = None;
+                self.set_intrq(true);
+                self.st = St::Result;
+            }
+        }
+        self.update_drq();
+    }
+
+    fn update_drq(&mut self) {
+        self.drq = !self.non_dma
+            && matches!(self.st, St::RdXfer | St::WrXfer | St::FmtId)
+            && self.now >= self.byte_ready_at;
+    }
+
+    pub fn msr(&self) -> u8 {
+        let cb = (self.st != St::Idle) as u8;
+        let ready = self.now >= self.byte_ready_at;
+        let (rqm, dio, ndm) = match self.st {
+            St::Idle | St::CmdArg => (true, false, false),
+            St::RdXfer if self.non_dma => (ready, true, true),
+            St::WrXfer | St::FmtId if self.non_dma => (ready, false, true),
+            St::Result => (true, true, false),
+            _ => (false, false, false),
+        };
+        (rqm as u8) << 7 | (dio as u8) << 6 | (ndm as u8) << 5 | cb << 4 | self.busy
+    }
+
+    pub fn ctrl_write(&mut self, v: u8, now: u64) {
+        self.now = now;
+        if v & 1 == 0 {
+            self.motor = [v & 2 != 0, false];
+        } else {
+            self.motor = [false, v & 2 != 0];
+        }
+        if v & 4 != 0 {
+            self.sw_reset();
+        }
+    }
+
+    pub fn dma_count_write(&mut self, v: u16) {
+        self.dma_count = v;
+    }
+
+    pub fn irq_clear(&mut self) {
+        self.int = false;
+    }
+
+    /// TC is pulsed on a DMA data access while the count is zero.
+    fn dma_tick(&mut self) -> bool {
+        if self.dma_count == 0 {
+            true
+        } else {
+            self.dma_count -= 1;
+            false
+        }
+    }
+
+    pub fn dma_read(&mut self) -> u8 {
+        let tc = self.dma_tick();
+        if self.st == St::RdXfer && !self.non_dma {
+            self.read_byte(tc)
+        } else {
+            self.buf[self.byte_i & 511]
+        }
+    }
+
+    pub fn dma_write(&mut self, v: u8) {
+        let tc = self.dma_tick();
+        if !self.non_dma {
+            match self.st {
+                St::WrXfer => self.write_byte(v, tc),
+                St::FmtId => self.fmt_byte(v, tc),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn fifo_read(&mut self, now: u64) -> u8 {
+        self.now = now;
+        match self.st {
+            St::Result => {
+                let v = self.res[self.res_i];
+                if self.op != 0x08 {
+                    self.set_intrq(false);
+                }
+                self.res_i += 1;
+                if self.res_i >= self.res_n {
+                    self.st = St::Idle;
+                }
+                v
+            }
+            St::RdXfer if self.non_dma => self.read_byte(false),
+            _ => self.buf[self.byte_i & 511],
+        }
+    }
+
+    pub fn fifo_write(&mut self, v: u8, now: u64) {
+        self.now = now;
+        match self.st {
+            St::Idle => {
+                self.op = v & 0x1F;
+                self.mt = v & 0x80 != 0;
+                self.argi = 0;
+                self.nargs = match self.op {
+                    0x03 => 2,
+                    0x04 | 0x07 | 0x0A => 1,
+                    0x05 | 0x06 | 0x09 | 0x0C => 8,
+                    0x0D => 5,
+                    0x0F => 2,
+                    _ => 0,
+                };
+                self.set_intrq(false);
+                if self.nargs == 0 {
+                    self.dispatch();
+                } else {
+                    self.st = St::CmdArg;
+                }
+            }
+            St::CmdArg => {
+                self.args[self.argi] = v;
+                self.argi += 1;
+                if self.argi >= self.nargs {
+                    self.dispatch();
+                }
+            }
+            St::WrXfer if self.non_dma => self.write_byte(v, false),
+            St::FmtId if self.non_dma => self.fmt_byte(v, false),
+            _ => {}
+        }
+        self.update_drq();
+    }
+
+    fn result(&mut self, bytes: &[u8]) {
+        self.res[..bytes.len()].copy_from_slice(bytes);
+        self.res_n = bytes.len();
+        self.res_i = 0;
+        self.st = St::Result;
+    }
+
+    /// Result after the ID-search delay (INT on completion).
+    fn result_delayed(&mut self, bytes: [u8; 7]) {
+        self.res = bytes;
+        self.res_n = 7;
+        self.res_i = 0;
+        self.st = St::IdWait;
+        self.id_at = Some(self.now + ID_DELAY);
+    }
+
+    fn result_now_int(&mut self, bytes: [u8; 7]) {
+        self.res = bytes;
+        self.res_n = 7;
+        self.res_i = 0;
+        self.st = St::Result;
+        self.set_intrq(true);
+    }
+
+    fn disk(&self, us: u8) -> Option<&Disk> {
+        if us < 2 {
+            self.drives[us as usize].as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn dispatch(&mut self) {
+        let a = self.args;
+        let us = a[0] & 3;
+        let hd = (a[0] >> 2) & 1;
+        let st0_err = 0x40 | (hd << 2) | us;
+        match self.op {
+            0x03 => {
+                self.non_dma = a[1] & 1 != 0;
+                self.st = St::Idle;
+            }
+            0x04 => {
+                let (wp, two) = match self.disk(us) {
+                    Some(d) => (d.write_protect, d.heads == 2),
+                    None => (false, false),
+                };
+                let st3 = (wp as u8) << 6
+                    | 0x20
+                    | ((us < 2 && self.pcn[us as usize] == 0) as u8) << 4
+                    | ((us < 2 && two) as u8) << 3
+                    | hd << 2
+                    | us;
+                self.result(&[st3]);
+            }
+            0x07 => {
+                self.busy |= 1 << us;
+                let st0 = if us >= 2 { 0x70 | us } else { 0x20 | us };
+                self.seek_at = Some((self.now + SEEK_DELAY, us, 0, st0));
+                self.st = St::Idle;
+            }
+            0x08 => {
+                self.set_intrq(false);
+                if self.seek_pend != 0 {
+                    let d = self.seek_pend.trailing_zeros() as usize;
+                    self.seek_pend &= !(1 << d);
+                    self.busy &= !(1 << d);
+                    self.result(&[self.seek_st0[d], self.pcn[d]]);
+                } else {
+                    self.result(&[0x80]);
+                }
+            }
+            0x0F => {
+                self.busy |= 1 << us;
+                self.seek_at = Some((self.now + SEEK_DELAY, us, a[1], 0x20 | (hd << 2) | us));
+                self.st = St::Idle;
+            }
+            0x0A => {
+                let pcn = self.pcn[us as usize];
+                let (ok, key) = match self.disk(us) {
+                    Some(d) => {
+                        let key = d.trk40_key && pcn == 40;
+                        (key || (pcn < d.cyls && hd < d.heads), key)
+                    }
+                    None => (false, false),
+                };
+                let (st0, st1) = if ok {
+                    (hd << 2 | us, 0)
+                } else {
+                    (st0_err, 0x05)
+                };
+                self.result_delayed([st0, st1, 0, pcn, hd, if key { 0x90 } else { 1 }, 2]);
+            }
+            0x06 | 0x0C | 0x05 | 0x09 => {
+                let write = matches!(self.op, 0x05 | 0x09);
+                self.cur_us = us;
+                self.cur_hd = hd;
+                self.cur_c = a[1];
+                self.cur_h = a[2];
+                self.cur_r = a[3];
+                self.cur_n = a[4];
+                self.eot = a[5];
+                self.tc_latched = false;
+                self.byte_i = 0;
+                self.sec_len = match a[4] {
+                    0 => 128,
+                    1 => 256,
+                    _ => 512,
+                };
+                let chrn = [a[1], a[2], a[3], a[4]];
+                let fail =
+                    |st1: u8, st2: u8| [st0_err, st1, st2, chrn[0], chrn[1], chrn[2], chrn[3]];
+                let pcn = self.pcn[us as usize];
+                match self.disk(us) {
+                    None => self.result_delayed(fail(0x05, 0)),
+                    Some(d) if write && d.write_protect => self.result_delayed(fail(0x02, 0)),
+                    Some(d) if a[1] != pcn || !d.sec_valid(a[1], a[2], a[3]) => {
+                        self.result_delayed(fail(0x04, if a[1] != pcn { 0x10 } else { 0 }))
+                    }
+                    Some(_) => {
+                        if write {
+                            self.st = St::WrXfer;
+                        } else {
+                            self.load_sector();
+                            self.st = St::RdXfer;
+                        }
+                        self.byte_ready_at = self.now + BYTE_TIME;
+                    }
+                }
+            }
+            0x0D => {
+                let pcn = self.pcn[us as usize];
+                self.cur_us = us;
+                self.cur_hd = hd;
+                self.cur_c = pcn;
+                self.cur_h = hd;
+                self.cur_r = 1;
+                self.cur_n = a[1];
+                self.fmt_sc = a[2];
+                self.fmt_fill = a[4];
+                self.fmt_idx = 0;
+                self.fmt_pos = 0;
+                self.tc_latched = false;
+                let (ok, wp) = match self.disk(us) {
+                    Some(d) => (true, d.write_protect),
+                    None => (false, false),
+                };
+                if !ok || wp {
+                    self.result_delayed([
+                        st0_err,
+                        if wp { 0x02 } else { 0x05 },
+                        0,
+                        pcn,
+                        hd,
+                        1,
+                        a[1],
+                    ]);
+                } else if a[2] == 0 {
+                    self.result_delayed([hd << 2 | us, 0, 0, pcn, hd, 1, a[1]]);
+                } else {
+                    self.st = St::FmtId;
+                    self.byte_ready_at = self.now;
+                }
+            }
+            _ => self.result(&[0x80]),
+        }
+        self.update_drq();
+    }
+
+    fn load_sector(&mut self) {
+        let us = self.cur_us as usize;
+        if let Some(d) = self.drives[us & 1].as_ref() {
+            let lba = d.lba(self.cur_c, self.cur_h, self.cur_r);
+            let mut b = [0u8; 512];
+            d.read_sector(lba, &mut b);
+            self.buf = b;
+        }
+        self.byte_i = 0;
+    }
+
+    fn store_sector(&mut self) {
+        let us = self.cur_us as usize;
+        let (c, h, r) = (self.cur_c, self.cur_h, self.cur_r);
+        let b = self.buf;
+        if let Some(d) = self.drives[us & 1].as_mut() {
+            let lba = d.lba(c, h, r);
+            d.write_sector(lba, &b);
+        }
+    }
+
+    /// Advance C/H/R after a sector; returns (next CHR, EOT reached without TC).
+    fn next_chr(&self, tc: bool) -> (u8, u8, u8, bool) {
+        let heads = self.disk(self.cur_us).map_or(1, |d| d.heads);
+        if self.cur_r != self.eot {
+            (self.cur_c, self.cur_h, self.cur_r.wrapping_add(1), false)
+        } else if self.mt && self.cur_h == 0 && heads == 2 {
+            (self.cur_c, 1, 1, false)
+        } else if !tc {
+            (self.cur_c, self.cur_h, self.cur_r, true)
+        } else {
+            (
+                self.cur_c.wrapping_add(1),
+                if self.mt { 0 } else { self.cur_h },
+                1,
+                false,
+            )
+        }
+    }
+
+    /// End of a sector: finish with a result or continue to the next one.
+    fn sector_done(&mut self, tc: bool) {
+        let (c, h, r, eot_no_tc) = self.next_chr(tc);
+        self.cur_c = c;
+        self.cur_h = h;
+        self.cur_r = r;
+        let base = self.cur_hd << 2 | self.cur_us;
+        if tc || eot_no_tc {
+            let st0 = if eot_no_tc { 0x40 | base } else { base };
+            let st1 = if eot_no_tc { 0x80 } else { 0 };
+            self.result_now_int([st0, st1, 0, c, h, r, self.cur_n]);
+        } else if !self.disk(self.cur_us).is_some_and(|d| d.sec_valid(c, h, r)) {
+            self.result_delayed([0x40 | base, 0x04, 0, c, h, r, self.cur_n]);
+        } else if self.st == St::RdXfer {
+            self.load_sector();
+        } else {
+            self.byte_i = 0;
+        }
+    }
+
+    fn read_byte(&mut self, tc_pulse: bool) -> u8 {
+        let v = self.buf[self.byte_i & 511];
+        let hit_tc = self.tc_latched || tc_pulse;
+        if hit_tc || self.byte_i + 1 >= self.sec_len {
+            self.sector_done(hit_tc);
+        } else {
+            self.byte_i += 1;
+        }
+        self.byte_ready_at = self.now + BYTE_TIME;
+        self.update_drq();
+        v
+    }
+
+    fn write_byte(&mut self, v: u8, tc_pulse: bool) {
+        self.buf[self.byte_i & 511] = v;
+        let hit_tc = self.tc_latched || tc_pulse;
+        if hit_tc {
+            self.tc_latched = true;
+        }
+        if hit_tc || self.byte_i + 1 >= self.sec_len {
+            for b in &mut self.buf[self.byte_i + 1..] {
+                *b = 0;
+            }
+            self.store_sector();
+            let tc = self.tc_latched;
+            self.sector_done(tc);
+        } else {
+            self.byte_i += 1;
+        }
+        self.byte_ready_at = self.now + BYTE_TIME;
+        self.update_drq();
+    }
+
+    fn fmt_byte(&mut self, v: u8, tc_pulse: bool) {
+        if tc_pulse {
+            self.tc_latched = true;
+        }
+        match self.fmt_pos {
+            0 => self.cur_c = v,
+            1 => self.cur_h = v,
+            2 => self.cur_r = v,
+            _ => self.cur_n = v,
+        }
+        if self.fmt_pos == 3 {
+            self.fmt_pos = 0;
+            self.buf = [self.fmt_fill; 512];
+            self.store_sector();
+            if self.tc_latched || self.fmt_idx + 1 >= self.fmt_sc {
+                let base = self.cur_hd << 2 | self.cur_us;
+                self.result_now_int([base, 0, 0, self.cur_c, self.cur_h, self.cur_r, self.cur_n]);
+            } else {
+                self.fmt_idx += 1;
+            }
+        } else {
+            self.fmt_pos += 1;
+        }
+        self.byte_ready_at = self.now + BYTE_TIME;
+        self.update_drq();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk360() -> Disk {
+        let mut d = vec![0u8; 368_640];
+        for (i, b) in d.iter_mut().enumerate() {
+            *b = (i / 512) as u8;
+        }
+        Disk::from_raw(d)
+    }
+
+    #[test]
+    fn read_sector_non_dma() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        let mut t = 0;
+        // SPECIFY non-DMA
+        for b in [0x03, 0xDF, 0x03] {
+            f.fifo_write(b, t);
+        }
+        // READ DATA C=0 H=1 R=3 N=2 EOT=9 (LBA 9*1+2 = 11)
+        for b in [0x46, 0x04, 0x00, 0x01, 0x03, 0x02, 0x09, 0x2A, 0xFF] {
+            f.fifo_write(b, t);
+        }
+        let mut got = Vec::new();
+        for _ in 0..512 {
+            t += BYTE_TIME;
+            f.run_until(t);
+            assert_eq!(f.msr() & 0xE0, 0xE0, "RQM|DIO|NDM during execution");
+            got.push(f.fifo_read(t));
+        }
+        assert!(got.iter().all(|&b| b == 11));
+        // No TC in non-DMA mode: continues with R=4; stop after one more byte via EOT? read on.
+        assert_eq!(f.st, St::RdXfer);
+    }
+
+    #[test]
+    fn imd_rejects_garbage() {
+        assert!(Disk::from_imd(b"not an imd").is_none());
+    }
+}
