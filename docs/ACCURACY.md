@@ -140,11 +140,28 @@ raises the 80186's HOLD and waits for HLDA. Modelled: each GCP access outside th
 (system RAM, ROM, cartridges) costs the CPU one GCP cycle (charged when the command starts, not
 spread over it); each CPU data access to the frame buffer while a frame-buffer command runs waits
 one GCP cycle and pushes the GCP's completion back by as much. Not modelled: the PAL's priorities
-(its equations are not on the sheet), the HOLD/HLDA handshake time, the display's own fetches,
-and code fetches from the frame buffer. Effect on top of concurrency: the DOS boot -154
+(its equations are not on the sheet), the HOLD/HLDA handshake time, and code fetches from the
+frame buffer. Effect on top of concurrency: the DOS boot -154
 instructions (2,242 CPU frame-buffer waits), SAMPLE2 -0.03% (279,071 waits), SATURN -0.5%
 (431,180 waits), AT.BAS 87 collision checks in 12,000 frames; Vyper's tempo unchanged. The
 headless summary line prints the wait count.
+
+The display read processor (U42, socketed, the third arbiter client: "+RP BRQ"/"+RP BGT") drives
+the colour DAC directly with no external line buffer, so it fetches over the graphics bus while it
+scans out. Its bus timing is undocumented (the FPGA core uses dual-port RAM and has no display
+contention at all), so the model is an estimate: during the 640 active dots of each displayed row
+the RP fetches that row's words (80 in the 16-colour and 640-wide 4-colour modes, 40 in the
+320-wide 4-colour and 640-wide 2-colour modes, 20 in the 320-wide 2-colour mode, none when the
+display shows black), spread evenly, each holding the bus for two ticks of the arbiter's ~7 MHz
+clock (704 TU). The real NTSC line has the same active fraction as the emulator's progressive one,
+so the bus share is the same: 50% in the 80-word modes. A CPU frame-buffer data access in a fetch
+window waits, on average, half an RP cycle times that share (a remainder carries over, so the
+waits stay deterministic). The GCP's frame-buffer accesses wait the same, averaged over the part
+of the command that overlaps fetch windows; the display mode is taken from when the command
+starts. Effect: the DOS boot -9,953 instructions (CPU 108,920 clocks, GCP 729); SAMPLE2 -0.17%
+(CPU 276,983, GCP 407,076); SATURN -0.49% (CPU 361,075, GCP 4,637,548); AT.BAS 80 collision
+checks in 12,000 frames; Vyper's tempo unchanged. Costs about 5% host speed. The headless
+summary prints both clock counts.
 
 SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
 transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.

@@ -594,6 +594,10 @@ fn run() -> Result<(), String> {
         "LEDs: yellow={y} green={g} red={r}; GCP blits: {}, CPU frame-buffer waits: {}",
         m.board.gcp.blits, m.board.gcp_fb_waits
     );
+    eprintln!(
+        "Display fetch waits: CPU {} clocks, GCP {} clocks",
+        m.board.rp_cpu_clocks, m.board.rp_gcp_clocks
+    );
 
     if let (Some(w), Some(p)) = (wav, &args.wav) {
         w.finish().map_err(|e| format!("{}: {e}", p.display()))?;

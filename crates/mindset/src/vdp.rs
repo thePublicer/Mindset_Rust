@@ -241,25 +241,13 @@ impl Vdp {
         false
     }
 
-    fn render_line(&mut self, v: usize, vram: &[u8], vram_128k: bool) {
-        let dx = self.screen_dx() as usize;
-        let dy = self.screen_dy() as usize;
-        let border = self.rgb(self.borderidx);
-        let row = v * H_VIS;
-        let active_row = v >= dy && v < dy + 400;
-        let ay = v.wrapping_sub(dy);
-        let ay_half = ay >> 1;
-        let bank_base: usize = if self.bank_sel() { 8000 } else { 0 };
-        let base_word = self.scan_word(vram_128k, 0);
-        let rd = |a14: usize| -> u16 {
-            let w = (base_word | (a14 & 0x3FFF)) * 2;
-            // Byte-swapped: even byte holds the leftmost pixels.
-            ((vram[w] as u16) << 8) | vram[w + 1] as u16
-        };
+    /// Row word offset and pixel mode for active row `ay`.
+    fn layout(&self, ay: usize) -> (usize, u8) {
         // (row word offset, pixel mode, x-unit is half-res?)
         // mode: 0=4bpp, 1=2bpp{0,1,4,5}, 2=2bpp{0,4,8,12}, 3=1bpp{0,1}, 4=1bpp{0,4}, 5=black
         let lp = self.large_pixels();
-        let (row_off, mode): (usize, u8) = if self.ibm_mode() {
+        let ay_half = ay >> 1;
+        if self.ibm_mode() {
             let r = (ay_half & 1) * 4096 + (ay_half >> 1) * 40;
             (r, if lp { 1 } else { 4 })
         } else if lp {
@@ -278,7 +266,36 @@ impl Vdp {
                 (true, _) => (ay * 40, 4),
                 _ => (0, 5),
             }
+        }
+    }
+
+    /// Frame-buffer words the display read processor fetches for one
+    /// displayed row (0 when the display shows black).
+    pub fn fetch_words(&self) -> u64 {
+        match self.layout(0).1 {
+            0 | 2 => 80,
+            1 | 4 => 40,
+            3 => 20,
+            _ => 0,
+        }
+    }
+
+    fn render_line(&mut self, v: usize, vram: &[u8], vram_128k: bool) {
+        let dx = self.screen_dx() as usize;
+        let dy = self.screen_dy() as usize;
+        let border = self.rgb(self.borderidx);
+        let row = v * H_VIS;
+        let active_row = v >= dy && v < dy + 400;
+        let ay = v.wrapping_sub(dy);
+        let bank_base: usize = if self.bank_sel() { 8000 } else { 0 };
+        let base_word = self.scan_word(vram_128k, 0);
+        let rd = |a14: usize| -> u16 {
+            let w = (base_word | (a14 & 0x3FFF)) * 2;
+            // Byte-swapped: even byte holds the leftmost pixels.
+            ((vram[w] as u16) << 8) | vram[w + 1] as u16
         };
+        let lp = self.large_pixels();
+        let (row_off, mode) = self.layout(ay);
         let row_off = bank_base + row_off;
         let pal: [u32; 16] = std::array::from_fn(|i| self.rgb(i as u8));
         let line = &mut self.frame[row..row + H_VIS];

@@ -36,11 +36,18 @@ pub struct Rtc {
 /// MAME runs the blit instantly; the FPGA runs it at 28.6 MHz with a
 /// one-clock BRAM. Real GCP timing is undocumented, so this models the
 /// FPGA (~1 CPU clock per 16-bit operation) until measured on hardware.
+///
 /// The CPU runs on meanwhile (the GCP's BUSY pin drives the 80186's TEST
 /// pin, so WAIT stalls until it is done). Bus contention: each GCP access
 /// outside the frame buffer holds the CPU (HOLD) for this long, and each
 /// CPU frame-buffer access during a frame-buffer command waits this long.
 pub const GCP_CLOCKS_PER_OP: u32 = 1;
+
+/// One display read-processor fetch on the graphics bus: two ticks of the
+/// arbiter's ~7 MHz clock (assumed; the RP's bus timing is undocumented).
+const RP_CYCLE_TU: u64 = 2 * TU_SYSMCU;
+/// A displayed row's fetch window: its 640 active dots.
+const RP_WINDOW_TU: u64 = 640 * TU_DOT;
 
 pub struct Board {
     // Configuration
@@ -94,6 +101,13 @@ pub struct Board {
     /// CPU clocks the GCP held the 80186 off its bus (HOLD), charged to
     /// the CPU's current step.
     stall: u32,
+    /// Fractional CPU frame-buffer wait for the display read processor
+    /// carried to the next access (TU).
+    rp_acc: u64,
+    /// CPU and GCP clocks lost to display read-processor fetches
+    /// (statistics).
+    pub rp_cpu_clocks: u64,
+    pub rp_gcp_clocks: u64,
     pub new_frame: bool,
     pub io_log: bool,
 }
@@ -148,6 +162,9 @@ impl Board {
             gcp_fb: false,
             gcp_fb_waits: 0,
             stall: 0,
+            rp_acc: 0,
+            rp_cpu_clocks: 0,
+            rp_gcp_clocks: 0,
             new_frame: false,
             io_log: false,
         }
@@ -363,6 +380,34 @@ impl Board {
         0xFFFF
     }
 
+    /// TU of `[t0, t1)` inside the display read processor's fetch
+    /// windows: the 640 active dots of each displayed row (from the current
+    /// window position; 0 when the display shows black). In a window the
+    /// RP holds the graphics bus for `fetch_words` RP_CYCLE_TU cycles,
+    /// spread evenly.
+    fn rp_window(&self, t0: u64, t1: u64) -> u64 {
+        if self.vdp.fetch_words() == 0 || t1 <= t0 {
+            return 0;
+        }
+        let dx = self.vdp.screen_dx() as u64;
+        let dy = self.vdp.screen_dy() as u64;
+        let mut ls = self.next_line - TU_LINE;
+        let mut v = self.vdp.vcnt as u64;
+        let mut overlap = 0;
+        while ls < t1 {
+            if v >= dy && v < dy + 400 {
+                let (w0, w1) = (ls + dx * TU_DOT, ls + (dx + 640) * TU_DOT);
+                let (a, b) = (w0.max(t0), w1.min(t1));
+                if b > a {
+                    overlap += b - a;
+                }
+            }
+            ls += TU_LINE;
+            v = (v + 1) % V_TOTAL;
+        }
+        overlap
+    }
+
     fn is_vram(&self, a: u32) -> bool {
         if self.vram_128k {
             (0xA0000..0xC0000).contains(&a)
@@ -512,6 +557,24 @@ impl Board {
                 // graphics bus with the CPU cycle by cycle (`mem_wait`).
                 self.stall += sys_ops * GCP_CLOCKS_PER_OP;
                 self.gcp_fb = fb_ops > 0;
+                // The display read processor takes its share of the
+                // graphics bus while the command runs: each GCP
+                // frame-buffer access waits, on average, half an RP cycle
+                // times the RP's share of the bus.
+                let len = self.gcp_done_at - self.now;
+                let win = self.rp_window(self.now, self.gcp_done_at);
+                if win > 0 && fb_ops > 0 {
+                    let words = self.vdp.fetch_words() as u128;
+                    let extra = (fb_ops as u128
+                        * (RP_CYCLE_TU as u128 / 2)
+                        * win as u128
+                        * words
+                        * RP_CYCLE_TU as u128
+                        / (len as u128 * RP_WINDOW_TU as u128))
+                        as u64;
+                    self.gcp_done_at += extra;
+                    self.rp_gcp_clocks += extra / TU_CPU;
+                }
             }
             0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
             // "-RHB IRST": GCP interrupt reset (the BIOS writes 0 here).
@@ -612,11 +675,22 @@ impl Bus for Board {
     /// uses the frame buffer waits for the GCP's current cycle, and the GCP
     /// finishes that much later.
     fn mem_wait(&mut self, addr: u32) -> u32 {
-        if self.gcp_fb
-            && self.gcp.busy()
-            && self.now < self.gcp_done_at
-            && self.is_vram(addr & 0xFFFFE)
-        {
+        if !self.is_vram(addr & 0xFFFFE) {
+            return 0;
+        }
+        // Display read processor: a CPU access during its fetch window
+        // waits, on average, half an RP cycle times the RP's bus share.
+        // `rp_acc` counts in TU / RP_WINDOW_TU.
+        let now = self.now;
+        let mut wait = 0;
+        if self.rp_window(now, now + 1) > 0 {
+            self.rp_acc += self.vdp.fetch_words() * RP_CYCLE_TU * (RP_CYCLE_TU / 2);
+            let unit = TU_CPU * RP_WINDOW_TU;
+            wait = (self.rp_acc / unit) as u32;
+            self.rp_acc %= unit;
+            self.rp_cpu_clocks += wait as u64;
+        }
+        wait + if self.gcp_fb && self.gcp.busy() && self.now < self.gcp_done_at {
             self.gcp_done_at += GCP_CLOCKS_PER_OP as u64 * TU_CPU;
             self.gcp_fb_waits += 1;
             GCP_CLOCKS_PER_OP
@@ -756,8 +830,37 @@ mod tests {
     }
 
     #[test]
+    fn display_fetches_delay_frame_buffer_accesses() {
+        let mut b = Board::new();
+        let words = b.vdp.fetch_words();
+        assert!(words > 0);
+        // Move to the middle of the first displayed row's active window.
+        let dy = b.vdp.screen_dy() as u64;
+        let dx = b.vdp.screen_dx() as u64;
+        let t = dy * TU_LINE + (dx + 320) * TU_DOT;
+        b.sync(t);
+        b.now = t;
+        // System RAM is never shared with the display.
+        assert_eq!(b.mem_wait(0x01000), 0);
+        // 1000 frame-buffer accesses wait words*RP_CYCLE/2 share in total.
+        let total: u64 = (0..1000).map(|_| b.mem_wait(0xB8000) as u64).sum();
+        let expect = 1000 * words * RP_CYCLE_TU * (RP_CYCLE_TU / 2) / (RP_WINDOW_TU * TU_CPU);
+        assert_eq!(total, expect);
+        assert!(expect > 0);
+        // In the horizontal blank there is no wait.
+        let t = t + 400 * TU_DOT;
+        b.sync(t);
+        b.now = t;
+        assert_eq!(b.mem_wait(0xB8000), 0);
+    }
+
+    #[test]
     fn cpu_frame_buffer_access_waits_for_gcp() {
         let mut b = Board::new();
+        // In the vertical blank, so the display fetches nothing.
+        let t = 490 * TU_LINE;
+        b.sync(t);
+        b.now = t;
         setup_blit(&mut b, 0xBB000);
         b.io_wr(0x8300, WORD, 0);
         let done = b.gcp_done_at;
