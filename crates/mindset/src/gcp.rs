@@ -10,6 +10,12 @@
 //! raises the GCP interrupt when the command finishes. The FPGA core has
 //! no GCP interrupt; this follows the BIOS (see `irq`).
 //!
+//! Collision detection (packet mode bit 0x0080, set by AH=16h AL bit 1):
+//! status bit 0x0400 is raised only if a pixel the blit writes lands on a
+//! destination pixel whose old value matches the kmask pattern (`collides`);
+//! the FPGA core and MAME set it after every command. Mindset GW-BASIC's
+//! object collisions (AT.BAS) are built on it.
+//!
 //! The blit runs to completion before the triggering OUT finishes (the
 //! RTL holds the I/O acknowledge, MAME runs it synchronously).
 
@@ -62,6 +68,8 @@ pub struct Gcp {
     /// INT3 and reads back as the system MCU's P1.7, active low (MCU
     /// command 0x00 returns P1).
     pub irq: bool,
+    /// Set during a collision-detecting blit when a hit is found.
+    collided: bool,
 }
 
 impl Gcp {
@@ -76,6 +84,7 @@ impl Gcp {
         let global_mode = sw(rd(m, 0xBFD76, &mut ops));
         let packet_adr = sw(rd(m, 0xBFD78, &mut ops));
         let packet_seg = sw(rd(m, 0xBFD7A, &mut ops));
+        self.collided = false;
         let base_mode = global_mode & !0x0002;
         if base_mode == 0x0005 || base_mode == 0x0101 {
             let mut w = [0u16; 14];
@@ -109,12 +118,25 @@ impl Gcp {
             }
             ops += self.blit(m, &p);
             self.blits += 1;
+            // Mode bit 0x0400 inverts the collision flag (MAME's reading; no
+            // known user).
+            if p.mode & 0x0080 != 0 && p.mode & 0x0400 != 0 {
+                self.collided = !self.collided;
+            }
+            if self.log && p.mode & 0x0080 != 0 {
+                eprintln!(
+                    "GCP: collision {}",
+                    if self.collided { "hit" } else { "miss" }
+                );
+            }
         } else if self.log {
             eprintln!(
                 "GCP: gmode={global_mode:04X} pkt={packet_seg:04X}:{packet_adr:04X} (unhandled)"
             );
         }
-        let st = m.rd(0xBFD74) | 0x0700;
+        // 0x0100 | 0x0200: done (the BIOS waits on 0x0200); 0x0400: collision.
+        // Raw CPU word, so these are the high byte of the big-endian status.
+        let st = m.rd(0xBFD74) | 0x0300 | if self.collided { 0x0400 } else { 0 };
         m.wr(0xBFD74, st);
         if global_mode & 0x0002 != 0 {
             self.irq = true;
@@ -185,6 +207,7 @@ impl Gcp {
         let rop = (p.mode >> 2) & 7;
         let transparent = p.mode & (1 << 6) != 0;
         let bpp = (p.mode >> 11) & 3;
+        let detect = p.mode & (1 << 7) != 0;
 
         let (mut sa, mut da) = (p.src_adr, p.dst_adr);
         for _ in 0..p.height {
@@ -220,6 +243,9 @@ impl Gcp {
                 } else {
                     cmask
                 };
+                if detect && !self.collided && collides(dst, eff, bpp, p.kmask) {
+                    self.collided = true;
+                }
                 m.wr(phys(p.dst_seg, dc), sw((dst & !eff) | (blend & eff)));
                 ops += 3;
                 if wc == 1 {
@@ -239,6 +265,28 @@ impl Gcp {
         }
         ops
     }
+}
+
+/// Whether any pixel written (`eff`) lands on an old destination pixel that
+/// matches the collision pattern: the kmask's high nibble is the mask and its
+/// low nibble the value (a guess: the BIOS's INT EFh AH=12h takes them in BH
+/// and BL, and the one known user, GW-BASIC, passes 1 and 1).
+fn collides(dst: u16, eff: u16, bpp: u16, kmask: u16) -> bool {
+    let (w, unit) = match bpp {
+        0 => (1, 1u16),
+        1 => (2, 0b11),
+        2 => (4, 0xF),
+        _ => (8, 0xFF),
+    };
+    let (mask, val) = ((kmask >> 8) & 0xF & unit, kmask & 0xF & unit);
+    let mut i = 0;
+    while i < 16 {
+        if (eff >> i) & unit != 0 && ((dst >> i) ^ val) & mask == 0 {
+            return true;
+        }
+        i += w;
+    }
+    false
 }
 
 /// Transparency mask: a pixel is opaque if any of its bits are set.
@@ -296,7 +344,7 @@ mod tests {
         m.0[0x20000..0x20004].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
         Gcp::default().trigger(&mut m);
         assert_eq!(&m.0[0x30000..0x30004], &[0x12, 0x34, 0x56, 0x78]);
-        assert_eq!(m.0[0xBFD75] & 0x07, 0x07);
+        assert_eq!(m.0[0xBFD75] & 0x07, 0x03);
     }
 
     #[test]
@@ -323,6 +371,38 @@ mod tests {
             assert_eq!(m.0[0x30000] == 0x12, copied, "gmode {gmode:04X}");
             assert_eq!(g.irq, irq, "gmode {gmode:04X}");
         }
+    }
+
+    /// 1 bpp transparent copy with collision detection over a destination
+    /// word, as GW-BASIC does (mode 01C0, kmask 0101).
+    fn collision_run(src: u16, dst: u16, mode: u16, kmask: u16) -> bool {
+        let mut m = Flat(vec![0; 0x100000]);
+        put_be(&mut m, 0xBFD76, 0x0005);
+        put_be(&mut m, 0xBFD7A, 0x1000);
+        let pkt = [
+            mode, 0x0000, 15, 0x0000, 15, 16, 1, 0, 0, 0xFFFF, 0x2000, 0x3000, 0xFFFF, kmask,
+        ];
+        for (i, w) in pkt.iter().enumerate() {
+            put_be(&mut m, 0x10000 + 2 * i, *w);
+        }
+        put_be(&mut m, 0x20000, src);
+        put_be(&mut m, 0x30000, dst);
+        Gcp::default().trigger(&mut m);
+        m.0[0xBFD75] & 0x04 != 0
+    }
+
+    #[test]
+    fn collision_detection() {
+        // Shapes that overlap in one pixel collide; disjoint ones do not.
+        assert!(collision_run(0x0F00, 0x0100, 0x01C0, 0x0101));
+        assert!(!collision_run(0x0F00, 0x00F0, 0x01C0, 0x0101));
+        // Transparent source pixels are not written, so they cannot collide.
+        assert!(!collision_run(0x0000, 0xFFFF, 0x01C0, 0x0101));
+        // Without the detect bit (0x0080) nothing is reported.
+        assert!(!collision_run(0x0F00, 0x0100, 0x0140, 0x0101));
+        // Mode bit 0x0400 inverts the flag.
+        assert!(!collision_run(0x0F00, 0x0100, 0x05C0, 0x0101));
+        assert!(collision_run(0x0F00, 0x00F0, 0x05C0, 0x0101));
     }
 
     #[test]

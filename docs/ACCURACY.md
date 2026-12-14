@@ -77,9 +77,19 @@ acknowledges by writing port 0x8340 and then runs its completion code (F800:3ED0
 ES:BX callback from AH=16h. So the latch drives INT3 alongside the MCU, reads as P1.7 low, and is
 cleared by a write to 0x8340. No Mindset software found so far turns it on (SAMPLE2 and FRIEZE call
 AH=16h with AL=0); a copy of SAMPLE2 patched to AL=4 runs normally with every fill interrupting
-and being acknowledged. Not modelled: collision detection (packet mode bit 0x0080; the status
-word always gets 0x0700, including what MAME calls the collision bit 0x0400, so the BIOS records a
-collision after every interrupting blit), and any delay before the interrupt (blits are instant).
+and being acknowledged. Not modelled: any delay before the interrupt (blits are instant).
+
+Collision detection (packet mode bit 0x0080, which INT EFh AH=16h AL bit 1 toggles) is modelled;
+the FPGA core and MAME set the collision status bit (0x0400 in the CPU's word, 0x0004 as AH=24h
+returns it) after every command. Here it is set only when a pixel the blit writes (inside the
+write masks and, if transparent, non-zero) lands on a destination pixel whose old value matches
+kmask (packet word 13): high nibble = mask, low nibble = value, per pixel. Its user is Mindset
+GW-BASIC's object driver (`ON COLLISION`; AT.BAS on `GWB1.IMD`): when two objects' boxes overlap
+it clears a scratch area, blits one object in, sets AH=16h AL=3 and kmask 0101 (AH=12h, BH/BL),
+blits the other in transparently and tests AH=24h bit 0x0004. Over 12,000 frames of AT.BAS that
+is 77 checks, 49 hits and 28 misses (boxes overlapping, faces not touching); with the old
+always-set bit all 77 were hits. Which nibble is mask and which value is a guess that GW-BASIC's
+0101 cannot tell apart; so is packet mode bit 0x0400, read as MAME's "invert collision flag".
 SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simulator (palette,
 face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
 faster (item 7).
