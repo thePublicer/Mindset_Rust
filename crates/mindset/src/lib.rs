@@ -3,6 +3,7 @@
 //! Hardware behaviour is ported from the `Mindset_MiSTer` FPGA core
 //! (`rtl/*.sv`), which follows MAME `src/mame/misc/mindset.cpp`.
 
+pub mod audio;
 pub mod board;
 pub mod fdc;
 pub mod gcp;

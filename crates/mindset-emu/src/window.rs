@@ -96,7 +96,13 @@ fn map_key(k: HK) -> Option<Key> {
     })
 }
 
-pub fn run(m: &mut Machine, scale: usize, frames: Option<u64>) -> Result<(), String> {
+pub fn run(
+    m: &mut Machine,
+    scale: usize,
+    frames: Option<u64>,
+    #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
+    wav: &mut Option<crate::wav::WavWriter>,
+) -> Result<(), String> {
     let scale = match scale {
         0 | 1 => Scale::X1,
         2 => Scale::X2,
@@ -138,8 +144,23 @@ pub fn run(m: &mut Machine, scale: usize, frames: Option<u64>) -> Result<(), Str
 
         m.run_frame();
         n += 1;
+        let samples = m.board.audio.take_samples();
+        if let Some(w) = wav {
+            w.write(&samples).map_err(|e| format!("wav: {e}"))?;
+        }
         win.update_with_buffer(m.frame(), H_VIS, V_VIS)
             .map_err(|e| e.to_string())?;
+
+        // With sound, pace on the device clock: keep ~3 frames queued.
+        #[cfg(feature = "audio")]
+        if let Some(snd) = sound {
+            snd.push(&samples);
+            let target = snd.rate as usize / 20;
+            while snd.queued() > target {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            continue;
+        }
 
         next += frame_time;
         let now = Instant::now();

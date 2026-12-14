@@ -1,0 +1,181 @@
+//! Sound subsystem tests, ported from Mindset_MiSTer `sim/tests/test_sound.py`
+//! (same firmware snippets and the same pass bands).
+
+use std::path::PathBuf;
+
+use i186::bus::{Bus, LO};
+use mindset::audio::FILTER_RATE;
+use mindset::timing::TU_SNDMCU;
+use mindset::{Board, RomSet};
+
+/// Advance the board by `ticks` 12 MHz clocks.
+fn run(b: &mut Board, ticks: u64) {
+    b.now += ticks * TU_SNDMCU;
+    let t = b.now;
+    b.sync(t);
+}
+
+/// Advance `ticks` and return the left/right outputs at the filter rate.
+fn capture(b: &mut Board, ticks: u64) -> Vec<[i16; 2]> {
+    b.audio.take_samples();
+    run(b, ticks);
+    b.audio.take_samples()
+}
+
+fn board_with(code: &[u8], stereo: bool) -> Board {
+    let mut b = Board::new();
+    b.stereo_en = stereo;
+    b.snd.load_rom(code);
+    b.stereo.load_rom(code);
+    b.reset();
+    b.audio.set_rate(FILTER_RATE);
+    b
+}
+
+/// Host write + wait for the echo, like `write_ob`/`write_st`.
+fn write_echo(b: &mut Board, base: u16, a0: u16, v: u8) {
+    b.io_write(base + a0 * 2, LO, v as u16);
+    for _ in 0..300 {
+        run(b, 1);
+        if b.io_read(base + 2, LO) & 1 != 0 {
+            assert_eq!(b.io_read(base, LO) as u8, v);
+            return;
+        }
+    }
+    panic!("no echo from sound MCU at {base:04X}");
+}
+
+#[test]
+fn mono_stereo_dacs_and_crosstalk() {
+    // JNIBF self; IN A,DBB; JF1 vol; OUTL P1,A; JMP ack; vol: OUTL P2,A; ack: OUT DBB,A; JMP 0
+    let code = [
+        0xD6, 0x00, 0x22, 0x76, 0x08, 0x39, 0x04, 0x09, 0x3A, 0x02, 0x04, 0x00,
+    ];
+    let mut b = board_with(&code, true);
+    run(&mut b, 30);
+    assert!(
+        !b.module_id_mode(),
+        "System MCU idle: Slot 0 should be active"
+    );
+
+    write_echo(&mut b, 0x82A0, 0, 0xC0);
+    write_echo(&mut b, 0x82A0, 1, 0x80);
+    let s = *capture(&mut b, 6400).last().unwrap();
+    assert!((7400..=8220).contains(&s[0]), "left {}", s[0]);
+    assert_eq!(s[1], 0, "right crosstalk");
+
+    write_echo(&mut b, 0x8080, 0, 0x40);
+    write_echo(&mut b, 0x8080, 1, 0xFF);
+    let s = *capture(&mut b, 6400).last().unwrap();
+    assert!((7000..=7900).contains(&s[0]), "left {}", s[0]);
+    assert!((-16400..=-14800).contains(&s[1]), "right {}", s[1]);
+
+    // Without the module, right mirrors left.
+    b.stereo_en = false;
+    let s = *capture(&mut b, 64).last().unwrap();
+    assert_eq!(s[0], s[1]);
+}
+
+#[test]
+fn tdm_carrier_rejection() {
+    // 9.52 kHz square between +24480 and -16320 (see test_sound.py).
+    let code = [
+        0x23, 0xFF, 0x3A, 0x23, 0xE0, 0x39, 0xB8, 0x12, 0xE8, 0x08, 0x23, 0x40, 0x39, 0xB8, 0x11,
+        0xE8, 0x0F, 0x04, 0x03,
+    ];
+    let mut b = board_with(&code, false);
+    run(&mut b, 16000);
+    let s: Vec<i32> = capture(&mut b, 2520).iter().map(|x| x[0] as i32).collect();
+    let avg = s.iter().sum::<i32>() as f64 / s.len() as f64;
+    let pp = s.iter().max().unwrap() - s.iter().min().unwrap();
+    assert!((3300.0..=4000.0).contains(&avg), "mixed average {avg}");
+    assert!(pp < 400, "carrier ripple p-p {pp}");
+}
+
+#[test]
+fn passband_2khz_and_dc_blocker() {
+    let code_2k = [
+        0x23, 0xFF, 0x3A, 0x23, 0xC0, 0x39, 0xB8, 0x61, 0xE8, 0x08, 0x23, 0x40, 0x39, 0xB8, 0x60,
+        0xE8, 0x0F, 0x04, 0x03,
+    ];
+    let mut b = board_with(&code_2k, false);
+    run(&mut b, 12800);
+    let s: Vec<i32> = capture(&mut b, 6000).iter().map(|x| x[0] as i32).collect();
+    let rms = (s.iter().map(|&v| (v * v) as f64).sum::<f64>() / s.len() as f64).sqrt();
+    assert!(*s.iter().max().unwrap() > 14000 && *s.iter().min().unwrap() < -14000);
+    assert!(rms > 11000.0, "2 kHz rms {rms}");
+
+    let code_dc = [0x23, 0x00, 0x39, 0x23, 0xDD, 0x3A, 0x04, 0x06];
+    let mut b = board_with(&code_dc, false);
+    let first = capture(&mut b, 6400).last().unwrap()[0];
+    assert!(first < -24000, "initial step {first}");
+    let settled = capture(&mut b, 240_000).last().unwrap()[0];
+    assert!((settled as i32).abs() < 6000, "DC blocker left {settled}");
+}
+
+fn boot_rom() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MINDSET_BOOT_ROM") {
+        return Some(p.into());
+    }
+    let p =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Mindset_MiSTer/secret/boot.rom");
+    p.is_file().then_some(p)
+}
+
+/// The real Sound MCU firmware, programmed as the BIOS PC-speaker emulation
+/// does: a 1000 Hz beep comes out at ~985 Hz with the 12 MHz crystal.
+#[test]
+fn real_firmware_pc_speaker_pitch() {
+    let Some(path) = boot_rom() else {
+        eprintln!("skipped: set MINDSET_BOOT_ROM to run");
+        return;
+    };
+    let roms = RomSet::from_boot_rom(&path).unwrap();
+    let mut b = board_with(&roms.snd_mcu, false);
+    run(&mut b, 20_000);
+
+    let host_write = |b: &mut Board, a0: u16, v: u8| {
+        for _ in 0..100_000 {
+            if b.io_read(0x82A2, LO) & 2 == 0 {
+                break;
+            }
+            run(b, 1);
+        }
+        b.io_write(0x82A0 + a0 * 2, LO, v as u16);
+        run(b, 1);
+    };
+    let poke = |b: &mut Board, addr: u8, v: u8| {
+        host_write(b, 1, addr);
+        host_write(b, 0, v);
+    };
+    let inc = 0x7701DC / 1193u32;
+    poke(&mut b, 0x00, inc as u8);
+    poke(&mut b, 0x01, (inc >> 8) as u8);
+    poke(&mut b, 0x1C, 0xFF);
+    poke(&mut b, 0x50, 0x01);
+    run(&mut b, 240_000);
+
+    let s: Vec<i32> = capture(&mut b, 720_000)
+        .iter()
+        .map(|x| x[0] as i32)
+        .collect();
+    let peak = s.iter().map(|v| v.abs()).max().unwrap();
+    assert!(peak > 2000, "no tone (peak {peak})");
+    let (hi, lo) = (peak * 3 / 10, -peak * 3 / 10);
+    let (mut state, mut xs) = (0, Vec::new());
+    for (i, &v) in s.iter().enumerate() {
+        if v > hi && state != 1 {
+            if state == -1 {
+                xs.push(i);
+            }
+            state = 1;
+        } else if v < lo {
+            state = -1;
+        }
+    }
+    assert!(xs.len() >= 10);
+    let period = (xs[xs.len() - 1] - xs[0]) as f64 / (xs.len() - 1) as f64 / FILTER_RATE as f64;
+    let freq = 1.0 / period;
+    eprintln!("real firmware PC-speaker tone: {freq:.1} Hz (peak {peak})");
+    assert!((965.0..=1005.0).contains(&freq), "{freq:.1} Hz");
+}

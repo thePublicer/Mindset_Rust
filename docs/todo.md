@@ -1,0 +1,58 @@
+# TODO
+
+What is left, roughly in priority order. Port behaviour from `../Mindset_MiSTer/rtl` rather
+than guessing, and record any deliberate deviation in `ACCURACY.md`.
+
+## Done
+
+- [x] 80186 CPU + PCB, MCS-48/UPI-41 core, memory/I/O map, VDP, GCP, i8272A FDC, I/O trap
+- [x] M1001 v1.7 and Mindset II v2.10 POST, MS-DOS 2.11 boot, Odesta Chess copy protection
+- [x] Keyboard matrix input (typing at the DOS prompt)
+- [x] Audio: DACs + RTL filter chain, live output (cpal), `--wav`, stereo module, RTL sound
+      tests ported (`crates/mindset/tests/sound.rs`)
+
+## Hardware still missing
+
+- [ ] **Cartridge NVRAM** (`--cart1-nvram` / `--cart2-nvram`, pure and 4 KB hybrid).
+      DOS's AUTOEXEC currently fails with "Bad command" because the NV-RAMDISK cart is absent.
+- [ ] **SASI hard disk** (Slot 2, 0x8100): port `mindset_sasi.sv`, Xebec geometry types 0/2/3,
+      `--hd <img>`; the Mindset II BIOS has the fixed-disk code built in.
+- [ ] **RS-232 module** (Slot 1, 0x80C0): INS8250 port, loopback and TCP bridge like the
+      MiSTer simulator.
+- [ ] **Split cartridge EPROMs** (`--cart1-lo/--cart1-hi`) and the hard-disk cart ROM pair.
+- [ ] **Mouse / joystick** host input (the matrix already decodes them; the window does not
+      feed them).
+
+## Accuracy
+
+- [ ] **GCP blit timing**: `GCP_CLOCKS_PER_OP` is a guess. Measure on hardware or find a
+      timing-sensitive title to calibrate against.
+- [ ] **80186 prefetch queue and wait states**: data-sheet counts assume a full queue.
+- [ ] **FDC rotational latency and head settle** (index pulse, sector position).
+- [ ] **Mid-line VDP register writes** (currently sampled once per line).
+- [ ] **DIV/IDIV divide-error return address** on a real 80186.
+- [ ] **Audio vs. real hardware**: compare the DOS BEL chime and music software against a
+      recording of a real Mindset; the analog stage after the DACs is undocumented.
+
+## Software to test
+
+- [ ] GW-BASIC (A: = DOS, B: = `GWB1.IMD`), including `SOUND` / `PLAY`
+- [ ] `sound_editor.exe` (needs a FAT image with it on, or host-folder disk support)
+- [ ] `PCPB1.IMD`
+- [ ] Lumena, 4-Point Graphics, Time Arts, Art Designer, Mindset demos
+- [ ] Stereo-aware software with `--stereo` (L/R separation)
+
+## Frontend
+
+- [ ] Interactive window testing on macOS (keyboard layout, F-keys, focus, scaling)
+- [ ] Disk mount/eject/swap at runtime
+- [ ] Save states (the machine is deterministic, so they also make good regression fixtures)
+- [ ] Composite/NTSC colour-artifact filter (`--composite` in the MiSTer simulator)
+- [ ] Video recording with audio
+
+## Testing
+
+- [ ] Golden-frame tests: hash the screen after N frames of BIOS / DOS / Chess boot
+      (skipped when ROMs are absent, like the real-firmware sound test)
+- [ ] CPU tests against the SingleStepTests 8088/80186 JSON suite
+- [ ] CI (GitHub Actions) for build, clippy, and the ROM-free tests

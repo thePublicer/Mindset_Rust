@@ -6,6 +6,7 @@
 use i186::bus::{Bus, ByteSel, HI, LO};
 use mcs48::{Mcs48, Pins, CLOCKS_PER_CYCLE};
 
+use crate::audio::Audio;
 use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
 use crate::iotrap::IoTrap;
@@ -67,11 +68,8 @@ pub struct Board {
     pub rtc: Option<Rtc>,
     nv_restored: bool,
 
-    /// On-board DAC latches (P1 = waveform, P2 = volume).
-    pub ob_wave: u8,
-    pub ob_vol: u8,
-    pub st_wave: u8,
-    pub st_vol: u8,
+    /// DACs and reconstruction filter (on-board + Slot 0 stereo module).
+    pub audio: Audio,
 
     /// Current time (TU) of the CPU instruction being executed.
     pub now: u64,
@@ -123,10 +121,7 @@ impl Board {
             sys_nvram: None,
             rtc: None,
             nv_restored: false,
-            ob_wave: 0x80,
-            ob_vol: 0,
-            st_wave: 0x80,
-            st_vol: 0,
+            audio: Audio::new(),
             now: 0,
             next_line: TU_LINE,
             stall: 0,
@@ -144,10 +139,7 @@ impl Board {
         self.stereo.reset();
         self.kbd.reset();
         self.nv_restored = false;
-        self.ob_wave = 0x80;
-        self.ob_vol = 0;
-        self.st_wave = 0x80;
-        self.st_vol = 0;
+        self.audio.reset();
         self.sys_t = self.now;
         self.snd_t = self.now;
         self.stereo_t = self.now;
@@ -190,6 +182,8 @@ impl Board {
     /// Bring every device up to time `t` (TU).
     pub fn sync(&mut self, t: u64) {
         self.run_mcus(t);
+        self.audio.stereo_en = self.stereo_en;
+        self.audio.run_until(t);
         self.fdc.run_until(t);
         while self.next_line <= t {
             if self.vdp.end_line(&self.vram, self.vram_128k) {
@@ -244,20 +238,20 @@ impl Board {
                     self.kbd_t += n as u64 * kbd_cyc;
                 }
                 2 => {
-                    let mut pins = DacPins {
-                        wave: &mut self.ob_wave,
-                        vol: &mut self.ob_vol,
-                    };
+                    let mut pins = DacPins::default();
                     let n = self.snd.step(&mut pins);
                     self.snd_t += n as u64 * snd_cyc;
+                    if pins.p1.is_some() || pins.p2.is_some() {
+                        self.audio.write(self.snd_t, false, pins.p1, pins.p2);
+                    }
                 }
                 _ => {
-                    let mut pins = DacPins {
-                        wave: &mut self.st_wave,
-                        vol: &mut self.st_vol,
-                    };
+                    let mut pins = DacPins::default();
                     let n = self.stereo.step(&mut pins);
                     self.stereo_t += n as u64 * snd_cyc;
+                    if pins.p1.is_some() || pins.p2.is_some() {
+                        self.audio.write(self.stereo_t, true, pins.p1, pins.p2);
+                    }
                 }
             }
         }
@@ -548,16 +542,20 @@ impl Pins for KbdPins<'_> {
     }
 }
 
-struct DacPins<'a> {
-    wave: &'a mut u8,
-    vol: &'a mut u8,
+/// Sound MCU ports: P1 latches the waveform DAC, P2 the volume DAC. The
+/// write is applied at the end of the instruction (OUTL/ANL/ORL's second
+/// machine cycle), which keeps DAC events in time order across MCUs.
+#[derive(Default)]
+struct DacPins {
+    p1: Option<u8>,
+    p2: Option<u8>,
 }
 
-impl Pins for DacPins<'_> {
+impl Pins for DacPins {
     fn p1_write(&mut self, v: u8) {
-        *self.wave = v;
+        self.p1 = Some(v);
     }
     fn p2_write(&mut self, v: u8) {
-        *self.vol = v;
+        self.p2 = Some(v);
     }
 }

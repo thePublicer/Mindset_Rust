@@ -16,9 +16,9 @@ follows MAME's `mindset.cpp`.
 | GCP blitter | Working | Pattern fill, fast copy, bit-shifted ROP blit, masks, transparency |
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
-| I/O trap | Ported | Not exercised yet |
-| Keyboard input | Wired | Matrix + window key mapping, untested interactively |
-| Audio | Not yet | MCU DAC latches captured; no output stage |
+| I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
+| Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt |
+| Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | RS-232, SASI hard disk, cart NVRAM | Not yet | Slots read as empty |
 
 Verified headless: M1001 v1.7 and Mindset II v2.10 POST, the animated logo, MS-DOS 2.11 to
@@ -44,8 +44,9 @@ Headless with a screenshot:
 ./target/release/mindset --bios boot.rom --floppy-a dos.imd --headless --frames 1800 --screenshot out.png
 ```
 
-`--help` lists every option. In the window, F11 is the Mindset System Configuration key and
-F12 resets.
+Sound plays through the default output device (`--mute` to turn it off); `--wav out.wav`
+records it, headless too. `--help` lists every option. In the window, F11 is the Mindset
+System Configuration key and F12 resets.
 
 ## Layout
 
@@ -53,10 +54,10 @@ F12 resets.
 |---|---|
 | `crates/i186` | 80186 chip: CPU core + Peripheral Control Block, `Bus` trait |
 | `crates/mcs48` | MCS-48 / UPI-41A microcontroller core |
-| `crates/mindset` | Board: memory/I/O decode, VDP, GCP, FDC, I/O trap, keyboard matrix, timebase |
-| `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window |
+| `crates/mindset` | Board: memory/I/O decode, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
+| `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, WAV writer |
 
-See `docs/ACCURACY.md` for the timing model and known gaps.
+See `docs/ACCURACY.md` for the timing model and known gaps, and `docs/todo.md` for what is left.
 
 ## License
 

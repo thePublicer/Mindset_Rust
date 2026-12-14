@@ -9,6 +9,9 @@ use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::{Config, Machine, Model, RomSet, Rtc};
 
+#[cfg(feature = "audio")]
+mod sound;
+mod wav;
 #[cfg(feature = "window")]
 mod window;
 
@@ -35,6 +38,8 @@ Run mode:
   --frames <n>          Stop after n frames (default: run until window closes; 300 headless)
   --screenshot <png>    Save the final frame as PNG
   --scale <n>           Window scale (default 1)
+  --mute                No host audio output
+  --wav <file>          Record the audio output to a 16-bit stereo WAV
 
 Debug:
   --trace               Log every instruction (very slow)
@@ -57,6 +62,8 @@ struct Args {
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
     scale: usize,
+    mute: bool,
+    wav: Option<PathBuf>,
     trace: bool,
     trace_from: Option<u64>,
     io_log: bool,
@@ -78,6 +85,8 @@ fn parse_args() -> Result<Args, String> {
         frames: None,
         screenshot: None,
         scale: 1,
+        mute: false,
+        wav: None,
         trace: false,
         trace_from: None,
         io_log: false,
@@ -112,6 +121,8 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--scale: {e}"))?
             }
+            "--mute" => a.mute = true,
+            "--wav" => a.wav = Some(val("--wav")?.into()),
             "--trace" => a.trace = true,
             "--trace-from" => {
                 a.trace_from = Some(
@@ -226,6 +237,33 @@ fn run() -> Result<(), String> {
         roms.bios.len() / 1024
     );
 
+    // Audio: the host device sets the sample rate; otherwise 48 kHz for
+    // WAV capture, or no samples at all.
+    #[cfg(feature = "audio")]
+    let sound = if args.headless || args.mute {
+        None
+    } else {
+        match sound::SoundOut::open() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("audio disabled: {e}");
+                None
+            }
+        }
+    };
+    #[cfg(feature = "audio")]
+    let host_rate = sound.as_ref().map(|s| s.rate);
+    #[cfg(not(feature = "audio"))]
+    let host_rate: Option<u32> = None;
+    let rate = host_rate.unwrap_or(if args.wav.is_some() { 48_000 } else { 0 });
+    m.board.audio.set_rate(rate);
+    let mut wav = match &args.wav {
+        Some(p) => {
+            Some(wav::WavWriter::create(p, rate).map_err(|e| format!("{}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+
     let start = Instant::now();
     if args.headless {
         let frames = args.frames.unwrap_or(300);
@@ -234,10 +272,21 @@ fn run() -> Result<(), String> {
                 m.trace = true;
             }
             m.run_frame();
+            let s = m.board.audio.take_samples();
+            if let Some(w) = &mut wav {
+                w.write(&s).map_err(|e| format!("wav: {e}"))?;
+            }
         }
     } else {
         #[cfg(feature = "window")]
-        window::run(&mut m, args.scale, args.frames)?;
+        window::run(
+            &mut m,
+            args.scale,
+            args.frames,
+            #[cfg(feature = "audio")]
+            sound.as_ref(),
+            &mut wav,
+        )?;
         #[cfg(not(feature = "window"))]
         return Err("built without the `window` feature; use --headless".into());
     }
@@ -260,6 +309,10 @@ fn run() -> Result<(), String> {
         m.board.gcp.blits
     );
 
+    if let (Some(w), Some(p)) = (wav, &args.wav) {
+        w.finish().map_err(|e| format!("{}: {e}", p.display()))?;
+        eprintln!("saved {}", p.display());
+    }
     if let Some(p) = &args.screenshot {
         save_png(p, m.frame()).map_err(|e| format!("{}: {e}", p.display()))?;
         eprintln!("saved {}", p.display());

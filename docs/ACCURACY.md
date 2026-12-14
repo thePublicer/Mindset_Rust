@@ -16,6 +16,22 @@ accumulators, no drift.
 - The MCUs run in lock-step (the one furthest behind always steps next), so the keyboard
   MCU's bit-banged serial link into the System MCU's T0 is sampled per machine cycle.
 - The VDP renders each raster line at the end of that line.
+- Sound MCU DAC writes take effect at the end of the writing instruction; the audio
+  integrator is advanced to that instant first, so the 64-tick boxcar sums exactly what the
+  RTL's per-12 MHz-tick accumulator would.
+
+## Audio
+
+`crates/mindset/src/audio.rs` is a bit-exact port of the `mindset_sound.sv` output stage
+(same fixed-point widths, shifts and saturation): `s8(P1-0x80) * u8(P2)`, a 64-tick boxcar
+(187.5 kHz), three Chamberlin SVF stages (6th-order Butterworth, fc ~3.58 kHz) and a 14.6 Hz
+DC blocker. Host samples are point-sampled from the 187.5 kHz filter output. In the window,
+emulation is paced by the sound card's clock (about 3 frames queued), so audio never drifts.
+`crates/mindset/tests/sound.rs` ports the RTL's cocotb sound tests with the same pass bands,
+including the real firmware's 1000 Hz PC beep (measured 984.8 Hz; the RTL expects ~985 Hz).
+
+The analog stage after the DACs on the real board is not documented; the filter chain is
+the FPGA core's reconstruction, not a measured response.
 
 ## Where this is more precise than the FPGA core
 
@@ -33,5 +49,6 @@ accumulators, no drift.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
-6. Audio output, RS-232, SASI hard disk, cartridge NVRAM and the stereo module's output are
-   not implemented.
+6. RS-232, SASI hard disk and cartridge NVRAM are not implemented.
+7. Audio has only been checked against the RTL tests and the DOS beep; there is no recording
+   of real hardware to compare against.
