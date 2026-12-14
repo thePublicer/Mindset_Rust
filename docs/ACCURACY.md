@@ -107,6 +107,11 @@ boot). AT.BAS gets one interrupt per collision (49 in 12,000 frames).
 
 SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
 transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.
+It draws the same as the FPGA simulator at frames 3000 and 4200 (planet positions differ, as with
+SAMPLE2). For the simulator, which cannot type: a raw copy of `dos.imd` holding BASIC.COM,
+BASIC.EXE and SATURN.BAS (copied with DOS `copy`, since GWB1.IMD is copy-protected and mtools reads
+it wrongly), `AUTOEXEC.BAT` = `basic saturn`, and `GWB1.IMD` in drive B (BASIC checks for its
+master disk).
 SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simulator (palette,
 face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
 faster (item 7).
