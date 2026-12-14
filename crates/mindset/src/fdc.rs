@@ -17,7 +17,10 @@
 //! the head and Format runs from index to index. Seeks step at SPECIFY's
 //! step rate, the head loads (HLT) when a command finds it unloaded and
 //! unloads HUT after the last one, and ID fields are unreadable while the
-//! head settles after a step (the drive's settle time).
+//! head settles after a step (the drive's settle time). A drive's motor
+//! takes SPIN_UP to reach speed; until then ID fields are unreadable while
+//! index pulses still count, so an early read can fail with No Data. A
+//! command for a drive whose motor is off waits for the motor.
 
 use crate::timing::TU_PER_SEC;
 
@@ -51,6 +54,9 @@ const HLT_UNIT: u64 = 4 * MS;
 /// Head settle after the last step pulse (5.25" DD drives: 15 ms). The 765
 /// does not wait for it; the drive cannot read ID fields until it ends.
 const SETTLE_TIME: u64 = 15 * MS;
+/// Motor start to full speed (the IBM PC's diskette table allows 500 ms
+/// for 5.25" DD drives).
+const SPIN_UP: u64 = 500 * MS;
 /// Most step pulses RECALIBRATE issues before giving up.
 const RECAL_STEPS: u8 = 77;
 
@@ -67,6 +73,9 @@ pub struct Disk {
     pub trk40_key: bool,
     pub write_protect: bool,
     pub dirty: bool,
+    /// Decoded from an IMD file: writes go to memory only (IMD files are
+    /// not written back).
+    pub imd: bool,
 }
 
 impl Disk {
@@ -97,6 +106,7 @@ impl Disk {
             trk40_key: t40,
             write_protect: false,
             dirty: false,
+            imd: false,
         }
     }
 
@@ -237,8 +247,11 @@ impl Disk {
             spt,
             trk0_spt10: vyper,
             trk40_key: key,
-            write_protect: true, // IMD images are not written back
+            // IMD records no write-protect tab: the disk takes writes, kept
+            // in memory (IMD files are not written back).
+            write_protect: false,
             dirty: false,
+            imd: true,
         })
     }
 
@@ -306,6 +319,8 @@ enum St {
     Idle,
     CmdArg,
     IdWait,
+    /// A command waiting for its drive's motor to be switched on.
+    MotorWait,
     RdXfer,
     WrXfer,
     FmtId,
@@ -370,8 +385,13 @@ pub struct Fdc {
     /// Per drive: when the head has settled after its last step.
     settle_until: [u64; 4],
     /// The current command may not see an ID field before this time
-    /// (head load, settle).
+    /// (head load, settle, spin-up).
     search_from: u64,
+    /// The current command's search began here (head loaded): the 765
+    /// counts index pulses from it.
+    index_from: u64,
+    /// Per drive: when its motor reached speed (None: motor off).
+    speed_at: [Option<u64>; 2],
 }
 
 impl Default for Fdc {
@@ -430,6 +450,8 @@ impl Fdc {
             head_until: 0,
             settle_until: [0; 4],
             search_from: 0,
+            index_from: 0,
+            speed_at: [None; 2],
         }
     }
 
@@ -519,9 +541,22 @@ impl Fdc {
         } else {
             self.motor = [false, v & 2 != 0];
         }
+        for i in 0..2 {
+            if !self.motor[i] {
+                self.speed_at[i] = None;
+            } else if self.speed_at[i].is_none() {
+                self.speed_at[i] = Some(now + SPIN_UP);
+            }
+        }
         if v & 4 != 0 {
             self.sw_reset();
+        } else if self.st == St::MotorWait && self.motor_on(self.args[0] & 3) {
+            self.dispatch();
         }
+    }
+
+    fn motor_on(&self, us: u8) -> bool {
+        us < 2 && self.motor[us as usize]
     }
 
     pub fn dma_count_write(&mut self, v: u16) {
@@ -661,7 +696,16 @@ impl Fdc {
         };
         self.head_us = us;
         self.head_until = u64::MAX;
-        self.search_from = (self.now + load).max(self.settle_until[us as usize & 3]);
+        self.index_from = self.now + load;
+        let speed = if us < 2 {
+            self.speed_at[us as usize].unwrap_or(0)
+        } else {
+            0
+        };
+        self.search_from = self
+            .index_from
+            .max(self.settle_until[us as usize & 3])
+            .max(speed);
     }
 
     /// When the current command can first read an ID field.
@@ -728,10 +772,26 @@ impl Fdc {
         Self::time_at(self.origin(), self.id_offset(us, c, h, r)) + (ID_TO_DATA + 1) * BYTE_TIME
     }
 
-    /// A sector that is not on the track: the 765 gives up at the second
-    /// index pulse.
-    fn not_found_at(&self) -> u64 {
-        Self::time_at(self.origin() + 1, 0) + REV_TIME
+    /// The 765 gives up a search at the second index pulse after `from`.
+    fn not_found_at(from: u64) -> u64 {
+        Self::time_at(from + 1, 0) + REV_TIME
+    }
+
+    /// The current command's search deadline (second index pulse after
+    /// the head loaded; index pulses come while the disk spins up).
+    fn deadline(&self) -> u64 {
+        Self::not_found_at(self.index_from)
+    }
+
+    /// ST1 for a search that read nothing usable by the deadline: Missing
+    /// Address Mark if no ID field was readable at all (still spinning up),
+    /// else No Data.
+    fn search_st1(&self) -> u8 {
+        if self.search_from >= self.deadline() {
+            0x01
+        } else {
+            0x04
+        }
     }
 
     fn result_now_int(&mut self, bytes: [u8; 7]) {
@@ -804,6 +864,10 @@ impl Fdc {
                 self.st = St::Idle;
             }
             0x0A => {
+                if self.disk(us).is_some() && !self.motor_on(us) {
+                    self.st = St::MotorWait;
+                    return;
+                }
                 self.start_search(us);
                 let pcn = self.pcn[us as usize];
                 let (ok, key) = match self.disk(us) {
@@ -815,7 +879,7 @@ impl Fdc {
                 };
                 if !ok {
                     let at = if self.disk(us).is_some() {
-                        self.not_found_at()
+                        self.deadline()
                     } else {
                         self.now + ID_DELAY
                     };
@@ -840,13 +904,23 @@ impl Fdc {
                     } else {
                         slot + 1
                     };
-                    self.result_at(
-                        [hd << 2 | us, 0, 0, pcn, hd, r, 2],
-                        at + ID_FIELD * BYTE_TIME,
-                    );
+                    if at >= self.deadline() {
+                        // Nothing readable before the second index pulse.
+                        let d = self.deadline();
+                        self.result_at([st0_err, 0x01, 0, pcn, hd, 1, 2], d);
+                    } else {
+                        self.result_at(
+                            [hd << 2 | us, 0, 0, pcn, hd, r, 2],
+                            at + ID_FIELD * BYTE_TIME,
+                        );
+                    }
                 }
             }
             0x06 | 0x0C | 0x05 | 0x09 => {
+                if self.disk(us).is_some() && !self.motor_on(us) {
+                    self.st = St::MotorWait;
+                    return;
+                }
                 self.start_search(us);
                 let write = matches!(self.op, 0x05 | 0x09);
                 self.cur_us = us;
@@ -871,8 +945,19 @@ impl Fdc {
                     None => self.result_delayed(fail(0x05, 0)),
                     Some(d) if write && d.write_protect => self.result_delayed(fail(0x02, 0)),
                     Some(d) if a[1] != pcn || !d.sec_valid(a[1], a[2], a[3]) => {
-                        let at = self.not_found_at();
-                        self.result_at(fail(0x04, if a[1] != pcn { 0x10 } else { 0 }), at)
+                        let at = self.deadline();
+                        let st1 = self.search_st1();
+                        self.result_at(fail(st1, if a[1] != pcn { 0x10 } else { 0 }), at)
+                    }
+                    Some(_)
+                        if Self::time_at(self.origin(), self.id_offset(us, pcn, a[2], a[3]))
+                            >= self.deadline() =>
+                    {
+                        // The sector's ID field does not come round (the
+                        // disk still spinning up) before the second index.
+                        let at = self.deadline();
+                        let st1 = self.search_st1();
+                        self.result_at(fail(st1, 0), at)
                     }
                     Some(_) => {
                         if write {
@@ -886,6 +971,10 @@ impl Fdc {
                 }
             }
             0x0D => {
+                if self.disk(us).is_some() && !self.motor_on(us) {
+                    self.st = St::MotorWait;
+                    return;
+                }
                 self.start_search(us);
                 let pcn = self.pcn[us as usize];
                 self.cur_us = us;
@@ -979,7 +1068,7 @@ impl Fdc {
             let st1 = if eot_no_tc { 0x80 } else { 0 };
             self.result_now_int([st0, st1, 0, c, h, r, self.cur_n]);
         } else if !self.disk(self.cur_us).is_some_and(|d| d.sec_valid(c, h, r)) {
-            let at = self.not_found_at();
+            let at = Self::not_found_at(self.now);
             self.result_at([0x40 | base, 0x04, 0, c, h, r, self.cur_n], at);
         } else {
             if self.st == St::RdXfer {
@@ -1064,6 +1153,12 @@ impl Fdc {
 mod tests {
     use super::*;
 
+    /// Drive A's motor on and already at speed.
+    fn spun(f: &mut Fdc) {
+        f.motor = [true, false];
+        f.speed_at = [Some(0), None];
+    }
+
     fn disk360() -> Disk {
         let mut d = vec![0u8; 368_640];
         for (i, b) in d.iter_mut().enumerate() {
@@ -1076,6 +1171,7 @@ mod tests {
     fn read_sector_non_dma() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         let mut t = 0;
         // SPECIFY non-DMA
         for b in [0x03, 0xDF, 0x03] {
@@ -1114,6 +1210,7 @@ mod tests {
     fn rotation_latency() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         // Just past sector 1's ID field: almost a whole turn to wait.
         let t = REV_TIME * 3 + (INDEX_GAP + 1) * BYTE_TIME;
         start_read(&mut f, t, 1);
@@ -1126,6 +1223,7 @@ mod tests {
     fn consecutive_sectors_follow_without_a_lost_turn() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         start_read(&mut f, 0, 1);
         let mut t = f.byte_ready_at;
         for _ in 0..512 {
@@ -1143,6 +1241,7 @@ mod tests {
     fn missing_sector_takes_two_index_pulses() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         start_read(&mut f, 100 * BYTE_TIME, 20);
         assert_eq!(f.st, St::IdWait);
         f.run_until(REV_TIME + 10);
@@ -1156,6 +1255,7 @@ mod tests {
     fn read_id_returns_the_sector_under_the_head() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         // Between sector 4's and sector 5's ID fields.
         let t = (INDEX_GAP + 3 * SECTOR_PITCH + 30) * BYTE_TIME;
         specify_bios(&mut f, t); // head load 4 ms: still before sector 5
@@ -1195,6 +1295,7 @@ mod tests {
     fn seek_steps_at_the_specified_rate() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         specify_bios(&mut f, 0);
         // SEEK 0 -> 10: ten 8 ms steps.
         let d = seek_done(&mut f, 0, &[0x0F, 0x00, 10]);
@@ -1216,6 +1317,7 @@ mod tests {
     fn head_settles_before_ids_are_read() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         specify_bios(&mut f, 0);
         // Seek to cylinder 1 so the last step ends at a known angle, then
         // read at once: sector 1's ID passes during the 15 ms settle.
@@ -1235,6 +1337,7 @@ mod tests {
     fn head_stays_loaded_for_hut() {
         let mut f = Fdc::new();
         f.drives[0] = Some(disk360());
+        spun(&mut f);
         specify_bios(&mut f, 0);
         f.start_search(0);
         assert_eq!(f.search_from, 4 * MS, "unloaded: HLT");
@@ -1246,6 +1349,51 @@ mod tests {
         f.now = 900 * MS;
         f.start_search(0);
         assert_eq!(f.search_from, 904 * MS, "HUT (480 ms) expired: HLT again");
+    }
+
+    #[test]
+    fn command_waits_for_the_motor() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        start_read(&mut f, 0, 1);
+        assert_eq!(f.st, St::MotorWait);
+        assert_eq!(f.msr() & 0x90, 0x10, "busy, no RQM");
+        // Motor on: the read starts. Spin-up (500 ms) outlasts two index
+        // pulses (200, 400 ms), so it ends with Missing Address Mark.
+        f.ctrl_write(0x02, 50 * MS);
+        assert_eq!(f.st, St::IdWait);
+        assert_eq!(f.id_at, Some(400 * MS));
+    }
+
+    #[test]
+    fn read_during_spin_up_fails_at_the_second_index() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        f.ctrl_write(0x02, 0); // motor on: full speed at 500 ms
+        start_read(&mut f, 10 * MS, 1);
+        // Head load 4 ms, then index pulses at 200 and 400 ms: nothing is
+        // readable by then.
+        assert_eq!(f.st, St::IdWait);
+        f.run_until(400 * MS);
+        assert_eq!(f.st, St::Result);
+        assert_eq!(f.res[0] & 0xC0, 0x40, "abnormal termination");
+        assert_eq!(f.res[1], 0x01, "Missing Address Mark");
+        // The retry, once the disk is up to speed, reads the sector.
+        f.res_i = f.res_n;
+        f.st = St::Idle;
+        start_read(&mut f, 520 * MS, 1);
+        assert_eq!(f.st, St::RdXfer);
+    }
+
+    #[test]
+    fn selecting_the_other_drive_stops_the_motor() {
+        let mut f = Fdc::new();
+        f.ctrl_write(0x02, 0);
+        assert_eq!(f.speed_at[0], Some(SPIN_UP));
+        f.ctrl_write(0x03, 600 * MS); // drive B, motor on
+        assert_eq!(f.speed_at, [None, Some(600 * MS + SPIN_UP)]);
+        f.ctrl_write(0x02, 700 * MS); // back to A: spins up again
+        assert_eq!(f.speed_at[0], Some(700 * MS + SPIN_UP));
     }
 
     #[test]

@@ -49,8 +49,8 @@ the FPGA core's reconstruction, not a measured response.
    Guy's video". MAME runs blits instantly, the FPGA at ~1 clock per operation.
 2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
    and odd-address fetches still deliver 2 bytes.
-3. The floppy disk turns whether or not the motor is on (no spin-up), and the 765 never reports
-   an overrun.
+3. The floppy motor's spin-up time (500 ms) is a standard figure, not measured on a Mindset
+   drive, and the 765 never reports an overrun.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
@@ -331,8 +331,8 @@ on its track. So:
 - FORMAT TRACK starts at the index pulse, asks for each sector's C, H, R, N one pitch apart and
   ends at the next index pulse: one revolution a track.
 
-Not modelled: motor spin-up (the disk always turns), index pulses as a signal (the Mindset's
-765 does not expose them). The FPGA core and MAME
+Not modelled: index pulses as a signal (the Mindset's 765 does not expose them). Motor spin-up:
+see "Floppy motor spin-up". The FPGA core and MAME
 do not model rotation. Effect: the DOS boot 14,002,409 -> 13,866,128 instructions (the CPU waits
 for sectors in the BIOS's polling loops); Vyper loads and its title-music tempo stays at 0.9975x,
 while the match with the real-hardware recording improves (correlation 0.64 -> 0.79); copy-
@@ -364,6 +364,49 @@ units are twice the data sheet's 8" ones, so:
 Effect: the DOS boot 13,866,128 -> 13,841,508 instructions; Vyper, Odesta Chess, GW-BASIC (AT.BAS,
 SATURN.BAS), DOS 2.11 FORMAT and both hard-disk boots unchanged in behaviour; Vyper's title tempo
 stays at 0.9975x (correlation 0.78).
+
+## Floppy motor spin-up
+
+Port 8050h bit 1 switches the motor of the drive bit 0 selects; as in the FPGA core and MAME,
+selecting one drive stops the other's motor. A drive reaches speed 500 ms after its motor starts
+(the IBM PC's diskette table allows 500 ms for 5.25" DD drives; the Mindset's drive is not
+documented). Until then its ID fields are unreadable, but index pulses still come, and the 765
+gives up at the second one: a read issued soon after the motor starts ends with Missing Address
+Mark (ST1 01h) at about 400 ms, and the BIOS retries. A command for a drive whose motor is off
+waits (busy, no RQM) until software turns the motor on; turning it off mid-command is not
+modelled.
+
+The BIOS issues its first read 61-75 ms after starting a motor, so with this model the first
+read after each motor start (boot, and every switch between drives A and B) fails once and is
+retried; DOS boots, Vyper, Odesta Chess, GW-BASIC (AT.BAS, SATURN.BAS, reading drive B), DOS
+2.11 FORMAT and the `mindset360.imd` demos all run. Effect: the DOS boot 13,841,508 ->
+13,804,261 instructions; Odesta Chess reaches its board later (between frames 3000 and 3600);
+Vyper's title tempo stays at 0.9975x.
+
+## IMD disks take writes
+
+IMD images used to be mounted write-protected, because the emulator does not write IMD files
+back. IMD records no write-protect tab, so programs that save to their disk got "Write protect
+error". Now an IMD disk takes writes in memory; they are lost on exit (`--save-disks` says
+"not saved" for it). Convert to a raw image to keep changes.
+
+## mindset360.imd demos
+
+`mindset360.imd` (a 360 KB DOS disk made with HxC, cylinders 40-41 empty) holds 12 Open Watcom C
+demo programs: BLT, BOXES, COLORBARS (run as `colorb~1` under DOS 2.11), DESTBUFF, FBDUMP, FONT,
+MOUSE, POLYGON, POLYLINE, SCENE, SYSFONT and VBI. All run (DOS on `dos.imd` in A:, the demo disk
+in B:). FBDUMP and SYSFONT write files to the disk, which needed the change above. DESTBUFF prints
+"Width: 160 Height: 200" and exits.
+
+BLT is the program in tschak909's "BLITTER speed" video (the same 128-ghost pile, one BLT COPY
+call per 128 ghosts). This build does 26 ghosts a frame here (6 calls in 30 frames; ~125
+instructions of its own per ghost, Watcom `rand()` with three MULs and `kbhit()`, plus ~190 of the
+BIOS's), and its frame-difference curve (1 frame apart: 0.18 of saturation) is slower than the
+video's (0.354), which the 1-2 clock GCP builds hardly change (0.199, 0.193). If the video ran this
+exact build, real hardware runs it ~1.7x faster than the emulator; `tools/blt128.asm`, with no C
+overhead, matched the video. The disk's BLT was built in 2026 and may differ from the 2019
+program, so this is not yet evidence against the CPU timing (which Vyper's tempo and SATURN.BAS
+support).
 
 ## Vyper audio comparison
 

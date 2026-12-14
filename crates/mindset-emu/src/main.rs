@@ -47,7 +47,8 @@ Machine:
   --cart2-nvram-file <f> Load/save Cart 2 NVRAM (implies --cart2-nvram)
   --floppy-a <img>      Drive A: raw .IMG/.DSK (160 KB-1.44 MB) or ImageDisk .IMD
   --floppy-b <img>      Drive B:
-  --save-disks          Write modified raw floppy images back on exit
+  --save-disks          Write modified raw floppy images back on exit (IMD
+                        disks take writes in memory only)
   --hd <img>            Slot 2 SASI hard disk C: (raw .hdv/.img; type from size:
                         <=12 MB 306x4x17, <=30 MB 612x4x17, else 841x8x17).
                         Written back on exit if changed
@@ -610,7 +611,12 @@ fn run() -> Result<(), String> {
     if args.save_disks {
         for (i, p) in args.floppy.iter().enumerate() {
             if let (Some(p), Some(d)) = (p, &m.board.fdc.drives[i]) {
-                if d.dirty && !d.write_protect {
+                if d.dirty && d.imd {
+                    eprintln!(
+                        "not saved: {} (IMD images are not written back)",
+                        p.display()
+                    );
+                } else if d.dirty && !d.write_protect {
                     std::fs::write(p, &d.data).map_err(|e| format!("{}: {e}", p.display()))?;
                     eprintln!("wrote {}", p.display());
                 }
