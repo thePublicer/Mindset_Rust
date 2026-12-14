@@ -35,6 +35,19 @@ including the real firmware's 1000 Hz PC beep (measured 984.8 Hz; the RTL expect
 The analog stage after the DACs on the real board is not documented; the filter chain is
 the FPGA core's reconstruction, not a measured response.
 
+## Keyboard matrix scan
+
+The matrix is combinational, as in `mindset_kbd.sv` and MAME: the scan timing is the real
+keyboard MCU firmware's, run cycle by cycle at 6 MHz. It walks the twelve select lines (rows
+0-10 on P1 and P2.0-2, then P2.3) about 45 us apart, a 0.54 ms pass every 12.1 ms. There is
+no debounce beyond that interval: the first pass that sees a change re-reads rows 6 and 10,
+and the serial transfer to the System MCU starts ~2 ms after the pass, so a key reaches the
+System MCU 2-14 ms after it changes. `crates/mindset/tests/keyboard.rs` pins these numbers.
+Not modelled: switch bounce (no data on the Mindset's switches; with a 12 ms scan it could
+only delay a key by one pass) and host key changes between frames (the window and `--type`
+apply them at frame starts; the frame and the scan drift against each other, so the delay
+still varies over the 12 ms the way a real keypress's does).
+
 ## Where this is more precise than the FPGA core
 
 - CPU instruction timing uses the 80186 data-sheet clock counts plus a bus interface unit

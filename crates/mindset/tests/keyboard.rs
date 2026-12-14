@@ -1,0 +1,127 @@
+//! Keyboard matrix scan timing of the real keyboard MCU firmware (i8749 at
+//! 6 MHz). The matrix itself is combinational, as in the RTL and MAME, so the
+//! scan timing comes entirely from the firmware; these numbers pin it.
+//! Needs the boot ROM (`MINDSET_BOOT_ROM`, or `../Mindset_MiSTer/secret/boot.rom`).
+
+use std::path::PathBuf;
+
+use mindset::keyboard::keys;
+use mindset::timing::TU_PER_SEC;
+use mindset::{Config, Machine, RomSet};
+
+fn boot_rom() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MINDSET_BOOT_ROM") {
+        return Some(p.into());
+    }
+    let p =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Mindset_MiSTer/secret/boot.rom");
+    p.is_file().then_some(p)
+}
+
+fn ms(tu: u64) -> f64 {
+    tu as f64 * 1e3 / TU_PER_SEC as f64
+}
+
+/// What happened on the keyboard MCU's ports, in TU from the start.
+#[derive(Default)]
+struct Trace {
+    /// Starts of a matrix pass (row 0 selected).
+    scans: Vec<u64>,
+    /// Ends of a matrix pass (everything deselected after select line 11).
+    scan_ends: Vec<u64>,
+    /// Edges of the serial line (P2.6) into the System MCU.
+    tx: Vec<u64>,
+}
+
+/// Run `dur` TU, pressing A at `press` and releasing it at `release`.
+fn trace(m: &mut Machine, dur: u64, press: u64, release: u64) -> Trace {
+    let t0 = m.now();
+    let mut tr = Trace::default();
+    let (mut p1, mut p2) = (m.board.kbd.p1, m.board.kbd.p2);
+    let (mut down, mut up) = (false, false);
+    while m.now() - t0 < dur {
+        let t = m.now() - t0;
+        if !down && t >= press {
+            m.board.keys.set(keys::A, true);
+            down = true;
+        }
+        if !up && t >= release {
+            m.board.keys.set(keys::A, false);
+            up = true;
+        }
+        m.step();
+        let t = m.now() - t0;
+        let (q1, q2) = (m.board.kbd.p1, m.board.kbd.p2);
+        // Select lines 0-7 are P1, 8-11 are P2.0-3 (low-active); the
+        // firmware walks all twelve (rows 0-10 and select line 11).
+        if q1 == 0xFE && q2 & 0xF == 0xF && p1 != 0xFE {
+            tr.scans.push(t);
+        }
+        if q1 == 0xFF && q2 & 0xF == 0xF && p1 == 0xFF && p2 & 0xF == 0x7 {
+            tr.scan_ends.push(t);
+        }
+        if (q2 ^ p2) & 0x40 != 0 {
+            tr.tx.push(t);
+        }
+        (p1, p2) = (q1, q2);
+    }
+    tr
+}
+
+fn booted() -> Option<Machine> {
+    let Some(path) = boot_rom() else {
+        eprintln!("skipped: set MINDSET_BOOT_ROM to run");
+        return None;
+    };
+    let roms = RomSet::from_boot_rom(&path).unwrap();
+    let mut m = Machine::new(&roms, &Config::default());
+    for _ in 0..300 {
+        m.run_frame();
+    }
+    Some(m)
+}
+
+#[test]
+fn matrix_scan_period_and_length() {
+    let Some(mut m) = booted() else { return };
+    let tr = trace(&mut m, TU_PER_SEC / 5, u64::MAX, u64::MAX);
+    assert!(tr.scans.len() >= 15, "{} scans", tr.scans.len());
+    // A full pass of the eleven rows every 12.1 ms, ~45 us per row.
+    for w in tr.scans.windows(2) {
+        let p = ms(w[1] - w[0]);
+        assert!((12.0..12.2).contains(&p), "scan period {p:.3} ms");
+    }
+    assert!(tr.scan_ends.len() >= 15, "{} scan ends", tr.scan_ends.len());
+    for s in &tr.scans {
+        let Some(e) = tr.scan_ends.iter().find(|&e| e > s) else {
+            continue;
+        };
+        let len = ms(e - s);
+        assert!((0.5..0.6).contains(&len), "scan length {len:.3} ms");
+    }
+    // Nothing pressed: nothing sent.
+    assert!(tr.tx.is_empty(), "idle keyboard sent {:?}", tr.tx);
+}
+
+#[test]
+fn key_is_sent_after_one_scan() {
+    let Some(mut m) = booted() else { return };
+    let s = TU_PER_SEC;
+    let (press, release) = (s / 20, s / 8);
+    let tr = trace(&mut m, s / 5, press, release);
+    // No debounce beyond the scan interval: the first pass that sees the
+    // change is followed ~2 ms later (two rows re-read, then the code) by
+    // the start of the serial transfer.
+    for (what, at) in [("press", press), ("release", release)] {
+        let scan = *tr.scans.iter().find(|&&t| t > at).unwrap();
+        let first_tx = *tr.tx.iter().find(|&&t| t > at).unwrap();
+        assert!(first_tx > scan, "{what}: sent before the scan saw it");
+        let lag = ms(first_tx - scan);
+        assert!(
+            (1.8..2.3).contains(&lag),
+            "{what}: sent {lag:.3} ms after the scan"
+        );
+        let total = ms(first_tx - at);
+        assert!(total < 12.1 + 2.3, "{what}: {total:.3} ms to send");
+    }
+}
