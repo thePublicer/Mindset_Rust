@@ -1187,7 +1187,8 @@ impl Cpu {
                 self.ip = ip;
                 Ok(23)
             }
-            0x9B => Ok(6),
+            // WAIT: 6 clocks, then hold until TEST is low.
+            0x9B => Ok(6 + s.bus.test_wait()),
             0x9C => {
                 let f = self.flags;
                 self.push(s, f);
@@ -1883,6 +1884,49 @@ mod tests {
         mem: Vec<u8>,
         io: Vec<(u16, u16)>,
     }
+
+    /// A bus whose TEST pin stays high for `busy` more clocks.
+    struct Busy {
+        ram: Ram,
+        busy: u32,
+    }
+    impl Bus for Busy {
+        fn mem_read(&mut self, a: u32, s: u8) -> u16 {
+            self.ram.mem_read(a, s)
+        }
+        fn mem_write(&mut self, a: u32, s: u8, d: u16) {
+            self.ram.mem_write(a, s, d)
+        }
+        fn io_read(&mut self, p: u16, s: u8) -> u16 {
+            self.ram.io_read(p, s)
+        }
+        fn io_write(&mut self, p: u16, s: u8, d: u16) {
+            self.ram.io_write(p, s, d)
+        }
+        fn test_wait(&mut self) -> u32 {
+            std::mem::take(&mut self.busy)
+        }
+    }
+
+    #[test]
+    fn wait_holds_until_test_is_low() {
+        let mut bus = Busy {
+            ram: Ram {
+                mem: vec![0; 0x100000],
+                io: vec![],
+            },
+            busy: 100,
+        };
+        bus.ram.mem[0x1000] = 0x9B; // wait
+        bus.ram.mem[0x1001] = 0x9B; // wait
+        let mut chip = I186::new();
+        chip.cpu.prefetch_model = false;
+        chip.cpu.sregs = [0, 0x0100, 0, 0];
+        chip.cpu.ip = 0;
+        assert_eq!(chip.step(&mut bus), 6 + 100);
+        assert_eq!(chip.step(&mut bus), 6, "TEST low: no hold");
+    }
+
     impl Bus for Ram {
         fn mem_read(&mut self, a: u32, _s: u8) -> u16 {
             self.mem[a as usize] as u16 | (self.mem[a as usize + 1] as u16) << 8

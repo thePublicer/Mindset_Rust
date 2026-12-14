@@ -73,12 +73,52 @@ pub struct Gcp {
     pub irq: bool,
     /// Set during a collision-detecting blit when a hit is found.
     collided: bool,
+    /// A started command whose completion (status bits, interrupt) is
+    /// still to be signalled: the status bits to OR in and whether it
+    /// raises INTR. `Some` = the GCP is busy.
+    pending: Option<(u16, bool)>,
 }
 
 impl Gcp {
     /// Run one GCP command. Returns the number of 16-bit memory
     /// operations performed (used to model bus occupancy).
+    /// Power-on/reset state: idle, no interrupt.
+    pub fn reset(&mut self) {
+        self.irq = false;
+        self.pending = None;
+        self.collided = false;
+    }
+
+    /// Start a command and complete it at once (status and interrupt).
     pub fn trigger<M: GcpMem>(&mut self, m: &mut M) -> u32 {
+        let ops = self.start(m);
+        self.finish(m);
+        ops
+    }
+
+    /// Whether a started command has not been signalled complete yet
+    /// (the GCP's BUSY pin).
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Signal completion of the started command: OR its status bits into
+    /// the status word and raise INTR if it asks to. No-op when idle.
+    pub fn finish<M: GcpMem>(&mut self, m: &mut M) {
+        if let Some((bits, irq)) = self.pending.take() {
+            let st = m.rd(0xBFD74) | bits;
+            m.wr(0xBFD74, st);
+            if irq {
+                self.irq = true;
+            }
+        }
+    }
+
+    /// Run a command's memory effects now and leave its completion
+    /// pending (see `finish`). Returns the 16-bit memory operations it
+    /// took, which set how long the GCP stays busy.
+    pub fn start<M: GcpMem>(&mut self, m: &mut M) -> u32 {
+        self.finish(m);
         let mut ops = 0u32;
         let rd = |m: &mut M, a: u32, ops: &mut u32| {
             *ops += 1;
@@ -134,15 +174,13 @@ impl Gcp {
         }
         // 0x0100 | 0x0200: done (the BIOS waits on 0x0200); 0x0400: collision.
         // Raw CPU word, so these are the high byte of the big-endian status.
-        let st = m.rd(0xBFD74) | 0x0300 | if self.collided { 0x0400 } else { 0 };
-        m.wr(0xBFD74, st);
+        let bits = 0x0300 | if self.collided { 0x0400 } else { 0 };
         // The Developer's Guide: "The system makes a collision interrupt call
         // at the end of a BLT operation that caused a collision", whether or
         // not the task-done interrupt is on; the BIOS records GCP WAIT's
         // per-blit collision bits only in that interrupt (F800:3ED0).
-        if global_mode & 0x0002 != 0 || self.collided {
-            self.irq = true;
-        }
+        let irq = global_mode & 0x0002 != 0 || self.collided;
+        self.pending = Some((bits, irq));
         ops + 2
     }
 
@@ -417,6 +455,29 @@ mod tests {
         // Mask 0 matches everything: always a hit, never in all-except mode.
         assert!(collision_run(0x0F00, 0x0000, 0x01C0, 0x0000));
         assert!(!collision_run(0x0F00, 0x0000, 0x05C0, 0x0000));
+    }
+
+    #[test]
+    fn start_defers_status_and_interrupt() {
+        let mut m = Flat(vec![0; 0x100000]);
+        put_be(&mut m, 0xBFD76, 0x0007);
+        put_be(&mut m, 0xBFD7A, 0x1000);
+        let pkt = [
+            0x0100, 0x0000, 15, 0x0000, 15, 32, 1, 0, 0, 0xFFFF, 0x2000, 0x3000, 0xFFFF, 0,
+        ];
+        for (i, w) in pkt.iter().enumerate() {
+            put_be(&mut m, 0x10000 + 2 * i, *w);
+        }
+        m.0[0x20000] = 0x12;
+        let mut g = Gcp::default();
+        g.start(&mut m);
+        // Memory effects at once; status and INTR only on completion.
+        assert_eq!(m.0[0x30000], 0x12);
+        assert!(g.busy() && !g.irq);
+        assert_eq!(m.0[0xBFD75], 0);
+        g.finish(&mut m);
+        assert!(!g.busy() && g.irq);
+        assert_eq!(m.0[0xBFD75] & 0x03, 0x03);
     }
 
     #[test]

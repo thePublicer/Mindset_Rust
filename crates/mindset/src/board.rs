@@ -31,11 +31,13 @@ pub struct Rtc {
     pub year: u8,
 }
 
-/// Bus occupancy charged to the CPU per GCP memory operation.
+/// GCP busy time per 16-bit memory operation, in CPU clocks.
 ///
 /// MAME runs the blit instantly; the FPGA runs it at 28.6 MHz with a
 /// one-clock BRAM. Real GCP timing is undocumented, so this models the
 /// FPGA (~1 CPU clock per 16-bit operation) until measured on hardware.
+/// The CPU runs on meanwhile (the GCP's BUSY pin drives the 80186's TEST
+/// pin, so WAIT stalls until it is done); bus contention is not modelled.
 pub const GCP_CLOCKS_PER_OP: u32 = 1;
 
 pub struct Board {
@@ -81,7 +83,8 @@ pub struct Board {
     /// Current time (TU) of the CPU instruction being executed.
     pub now: u64,
     next_line: u64,
-    stall: u32,
+    /// When the started GCP command completes (TU).
+    gcp_done_at: u64,
     pub new_frame: bool,
     pub io_log: bool,
 }
@@ -132,14 +135,14 @@ impl Board {
             audio: Audio::new(),
             now: 0,
             next_line: TU_LINE,
-            stall: 0,
+            gcp_done_at: 0,
             new_frame: false,
             io_log: false,
         }
     }
 
     pub fn reset(&mut self) {
-        self.gcp.irq = false;
+        self.gcp.reset();
         self.vdp.reset();
         self.iotrap.reset();
         self.fdc.reset();
@@ -192,7 +195,18 @@ impl Board {
     // ------------------------------------------------------------------
 
     /// Bring every device up to time `t` (TU).
+    /// Signal completion of the GCP's started command.
+    fn finish_gcp(&mut self) {
+        let mut gm = GcpBus { board: self };
+        let mut gcp = std::mem::take(&mut gm.board.gcp);
+        gcp.finish(&mut gm);
+        self.gcp = gcp;
+    }
+
     pub fn sync(&mut self, t: u64) {
+        if self.gcp.busy() && t >= self.gcp_done_at {
+            self.finish_gcp();
+        }
         self.run_mcus(t);
         self.audio.stereo_en = self.stereo_en;
         self.audio.run_until(t);
@@ -471,9 +485,13 @@ impl Board {
             0x8300 | 0x8301 => {
                 let mut gm = GcpBus { board: self };
                 let mut gcp = std::mem::take(&mut gm.board.gcp);
-                let ops = gcp.trigger(&mut gm);
+                // The memory effects happen now; status and INTR come when
+                // the GCP's busy time is up (`sync`). The BIOS WAITs (TEST =
+                // BUSY) before starting another command; if one comes early
+                // anyway the previous one completes first.
+                let ops = gcp.start(&mut gm);
                 self.gcp = gcp;
-                self.stall += ops * GCP_CLOCKS_PER_OP;
+                self.gcp_done_at = self.now + (ops * GCP_CLOCKS_PER_OP) as u64 * TU_CPU;
             }
             0x8320..=0x8323 => self.vdp.io_write(a0, sel, d),
             // "-RHB IRST": GCP interrupt reset (the BIOS writes 0 here).
@@ -546,8 +564,13 @@ impl Bus for Board {
         self.io_wr(port, sel, data)
     }
 
-    fn take_stall(&mut self) -> u32 {
-        std::mem::take(&mut self.stall)
+    /// TEST is the inverted GCP BUSY pin: WAIT holds until the GCP is done.
+    fn test_wait(&mut self) -> u32 {
+        if !self.gcp.busy() {
+            return 0;
+        }
+        // The step's time then passes and `sync` completes the command.
+        self.gcp_done_at.saturating_sub(self.now).div_ceil(TU_CPU) as u32
     }
 }
 

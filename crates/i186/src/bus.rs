@@ -31,4 +31,8 @@ pub trait Bus {
     fn take_stall(&mut self) -> u32 {
         0
     }
+    /// CPU clocks until the TEST pin goes low, for WAIT (default: low).
+    fn test_wait(&mut self) -> u32 {
+        0
+    }
 }

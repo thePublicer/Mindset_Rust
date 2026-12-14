@@ -123,11 +123,16 @@ multiplexed bus. U20 (74LS155) splits the GCP select (8300-837F, PCS6) by A5/A6 
 interrupt reset). The GCP's INTR pin is "-RHB INTR" (10K pull-up); it goes to the 8042's P1.7
 (pin 39) and, with the 8042's P2.7 "-KB INTR", into a 74LS00 NAND (U56) whose output is the
 80186's INT3. The 8042 firmware never reads P1.7 to raise P2.7, so this gate is what delivers the
-GCP interrupt. The I/O map calls 8300-831E "RHB CHANNEL ATTN." One thing not modelled: the GCP's
-BUSY pin drives the 80186's TEST pin through an inverter, so on the board the CPU runs on during
-a blit and the BIOS's WAIT instructions (before it rewrites the packet) stall until the GCP is
-idle. Here a blit finishes during the OUT that starts it, with its time charged to the CPU there,
-so WAIT never waits.
+GCP interrupt. The I/O map calls 8300-831E "RHB CHANNEL ATTN." The GCP's BUSY pin drives the 80186's
+TEST pin through an inverter, so the CPU runs on during a blit and the BIOS's WAIT instructions
+(before it rewrites the packet) stall until the GCP is idle. That is modelled: a command's memory
+effects happen when it is started (bus contention is not modelled), but its status bits and
+INTR come when its busy time is up (1 CPU clock per 16-bit operation, `GCP_CLOCKS_PER_OP`), and
+WAIT holds until then. The FPGA core instead holds the CPU's I/O cycle for the whole blit, as this
+emulator did before. Effect: SAMPLE2 runs 2.7% more instructions in 2700 frames, SATURN 3.6%,
+AT.BAS runs 90 collision checks in 12,000 frames instead of 77, the DOS boot +1,797 instructions;
+Vyper's title-music tempo is unchanged (zero lag at 10-29 s). In SAMPLE2, 47 WAITs find the GCP
+busy, for up to 18,680 clocks each.
 
 SATURN.BAS (`GWB1.IMD`) bounces a ringed planet over a striped "MINDSET" text background with
 transparent 2 bpp object blits (14 views from edge-on to tilted); it uses no collision detection.
