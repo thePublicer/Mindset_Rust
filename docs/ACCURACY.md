@@ -61,6 +61,18 @@ the FPGA core's reconstruction, not a measured response.
 8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
    driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
 
+## GCP global modes
+
+The blitter runs global modes 0x0005 and 0x0101 (as the FPGA core and MAME do) and only sets the
+done bits for anything else. The BIOS also issues 0x0501: in the INT 10h mode set (F800:4678, over
+a stale packet, without waiting) and before drawing a character (F800:2ABE, after writing 0x05xx to
+port 0x8322, waiting for the done bit and reading nothing back). It looks like a reset/sync, so
+"done at once" is what it needs; a plain DOS boot issues it three times. The BIOS can also toggle
+the global mode to 0x0007 (F800:3E07); nothing seen so far uses that.
+SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simulator (palette,
+face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
+faster (item 7).
+
 ## SASI drive types
 
 The drive type is the module's DIP switches (`~dip & 0x70`), and each BIOS has its own table:
