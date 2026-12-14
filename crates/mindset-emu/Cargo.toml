@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["window", "audio", "gamepad"]
-window = ["dep:minifb"]
+window = ["dep:minifb", "dep:objc2"]
 audio = ["dep:cpal"]
 gamepad = [
     "window",
@@ -31,6 +31,8 @@ cpal = { version = "0.15", optional = true }
 # Switch Pro Controller correctly, which IOKit-based gilrs does not),
 # gilrs elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Pointer capture asks NSApplication whether the app is active.
+objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true, features = ["NSArray", "NSDate", "NSRunLoop", "NSString"] }
 objc2-game-controller = { version = "0.3", optional = true, default-features = false, features = [
     "std",

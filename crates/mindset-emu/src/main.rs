@@ -11,6 +11,8 @@ use mindset::{Config, Machine, Model, RomSet, Rtc};
 
 #[cfg(feature = "gamepad")]
 mod gamepad;
+#[cfg(feature = "window")]
+mod pointer;
 mod serial;
 #[cfg(feature = "audio")]
 mod sound;
@@ -84,6 +86,9 @@ Debug:
                         From that frame on, move the mouse dx,dy counts per frame
                         (dy positive = down) and hold buttons L and/or R; headless,
                         repeatable (e.g. 3000:4,0,L ... 3100:0,0)
+  --mouse-grab          Capture the mouse pointer at startup (window; otherwise click
+                        the window to capture it, Ctrl+Shift+G to release; macOS and
+                        Windows, elsewhere the pointer is followed while over the window)
   --pad-log             Print every gamepad -> joystick change (window)
   --rs232-log           Print bytes passing through the RS-232 TCP bridge
 ";
@@ -131,6 +136,7 @@ struct Args {
     io_log: bool,
     gcp_log: bool,
     pad_log: bool,
+    mouse_grab: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -164,6 +170,7 @@ fn parse_args() -> Result<Args, String> {
         io_log: false,
         gcp_log: false,
         pad_log: false,
+        mouse_grab: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -265,6 +272,7 @@ fn parse_args() -> Result<Args, String> {
             "--io-log" => a.io_log = true,
             "--gcp-log" => a.gcp_log = true,
             "--pad-log" => a.pad_log = true,
+            "--mouse-grab" => a.mouse_grab = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -559,6 +567,7 @@ fn run() -> Result<(), String> {
             args.scale,
             args.frames,
             args.pad_log,
+            args.mouse_grab,
             bridge.as_mut(),
             #[cfg(feature = "audio")]
             sound.as_ref(),

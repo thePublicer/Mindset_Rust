@@ -99,62 +99,166 @@ fn map_key(k: HK) -> Option<Key> {
 /// Screen pixels per mouse count. The Mindset mouse sends raw counts; PC Paintbrush
 /// moves its cursor 2 pixels of this 752-pixel-wide picture per count, so this
 /// keeps the guest cursor under the host pointer there.
-const PX_PER_COUNT: f32 = 2.0;
+const PX_PER_COUNT: f64 = 2.0;
 
-/// Host pointer -> Mindset mouse. There is no pointer capture: motion over the
-/// window becomes counts, and the host cursor is hidden there so only the
-/// guest's cursor shows. Buttons are released when the pointer leaves.
-#[derive(Default)]
+/// Host pointer -> Mindset mouse.
+///
+/// With pointer capture (macOS, Windows): a click on the window captures the
+/// pointer (that click is not passed on); the host cursor is hidden and put back
+/// on the spot clicked every frame, so motion never runs out at a screen edge.
+/// Ctrl+Shift+G or switching to another app releases it.
+///
+/// Without (other platforms): motion over the window becomes counts, the host
+/// cursor is hidden there, and buttons are released when the pointer leaves.
 struct HostMouse {
-    last: Option<(f32, f32)>,
-    acc: (f32, f32),
+    capture: bool,
+    captured: bool,
+    /// Global position the pointer is warped back to while captured.
+    anchor: (f64, f64),
+    /// Swallow the left button until it is released (the capture click).
+    swallow: bool,
+    last: Option<(f64, f64)>,
+    acc: (f64, f64),
+    /// Host units (points or pixels) per picture pixel: the window scale.
+    scale: f64,
+    cursor_shown: bool,
 }
 
 impl HostMouse {
-    fn poll(&mut self, win: &Window, m: &mut Machine) {
-        let keys = &mut m.board.keys;
-        // Not gated on `win.is_active()`: minifb 0.27 inverts it on macOS
-        // (`mfb_is_active(..) == 0`), so it reads false while focused.
+    fn new(scale: f64) -> Self {
+        HostMouse {
+            capture: crate::pointer::SUPPORTED,
+            captured: false,
+            anchor: (0.0, 0.0),
+            swallow: false,
+            last: None,
+            acc: (0.0, 0.0),
+            scale,
+            cursor_shown: true,
+        }
+    }
+
+    fn show_cursor(&mut self, win: &mut Window, show: bool) {
+        if show != self.cursor_shown {
+            win.set_cursor_visibility(show);
+            self.cursor_shown = show;
+        }
+    }
+
+    /// Send `d` host units of motion (picture pixels times `scale`).
+    fn feed(&mut self, m: &mut Machine, dx: f64, dy: f64) {
+        self.acc.0 += dx / (PX_PER_COUNT * self.scale);
+        self.acc.1 += dy / (PX_PER_COUNT * self.scale);
+        let (cx, cy) = (self.acc.0.trunc(), self.acc.1.trunc());
+        self.acc.0 -= cx;
+        self.acc.1 -= cy;
+        m.board.keys.mouse_move(
+            cx.clamp(-127.0, 127.0) as i32,
+            cy.clamp(-127.0, 127.0) as i32,
+        );
+    }
+
+    fn release(&mut self, win: &mut Window, m: &mut Machine) {
+        self.captured = false;
+        self.last = None;
+        self.acc = (0.0, 0.0);
+        m.board.keys.mouse_left = false;
+        m.board.keys.mouse_right = false;
+        self.show_cursor(win, true);
+        win.set_title(TITLE);
+    }
+
+    fn grab(&mut self, win: &mut Window) -> bool {
+        let Some(p) = crate::pointer::cursor() else {
+            return false;
+        };
+        self.captured = true;
+        self.anchor = p;
+        self.acc = (0.0, 0.0);
+        self.show_cursor(win, false);
+        win.set_title(TITLE_CAPTURED);
+        true
+    }
+
+    fn poll(&mut self, win: &mut Window, m: &mut Machine, release_keys: bool) {
+        if !self.capture {
+            return self.poll_hover(win, m);
+        }
+        let left = win.get_mouse_down(MouseButton::Left);
+        if self.captured {
+            if release_keys || !crate::pointer::focused(win.get_window_handle()) {
+                return self.release(win, m);
+            }
+            if let Some((x, y)) = crate::pointer::cursor() {
+                let (dx, dy) = (x - self.anchor.0, y - self.anchor.1);
+                if dx != 0.0 || dy != 0.0 {
+                    crate::pointer::warp(self.anchor.0, self.anchor.1);
+                    // The warp lands to the nearest device pixel: measure
+                    // from where it really went, or the error adds up.
+                    if let Some(p) = crate::pointer::cursor() {
+                        self.anchor = p;
+                    }
+                    self.feed(m, dx, dy);
+                }
+            }
+            if !left {
+                self.swallow = false;
+            }
+            m.board.keys.mouse_left = left && !self.swallow;
+            m.board.keys.mouse_right = win.get_mouse_down(MouseButton::Right);
+        } else if left
+            && win.get_mouse_pos(MouseMode::Discard).is_some()
+            && crate::pointer::focused(win.get_window_handle())
+            && self.grab(win)
+        {
+            self.swallow = true;
+        }
+    }
+
+    fn poll_hover(&mut self, win: &mut Window, m: &mut Machine) {
         let Some((x, y)) = win.get_mouse_pos(MouseMode::Discard) else {
             self.last = None;
             self.acc = (0.0, 0.0);
-            keys.mouse_left = false;
-            keys.mouse_right = false;
+            m.board.keys.mouse_left = false;
+            m.board.keys.mouse_right = false;
             return;
         };
+        self.show_cursor(win, false);
+        let (x, y) = (x as f64 * self.scale, y as f64 * self.scale);
         if let Some((lx, ly)) = self.last {
-            self.acc.0 += (x - lx) / PX_PER_COUNT;
-            self.acc.1 += (y - ly) / PX_PER_COUNT;
-            let (dx, dy) = (self.acc.0.trunc(), self.acc.1.trunc());
-            self.acc.0 -= dx;
-            self.acc.1 -= dy;
-            keys.mouse_move(
-                dx.clamp(-127.0, 127.0) as i32,
-                dy.clamp(-127.0, 127.0) as i32,
-            );
+            self.feed(m, x - lx, y - ly);
         }
         self.last = Some((x, y));
-        keys.mouse_left = win.get_mouse_down(MouseButton::Left);
-        keys.mouse_right = win.get_mouse_down(MouseButton::Right);
+        m.board.keys.mouse_left = win.get_mouse_down(MouseButton::Left);
+        m.board.keys.mouse_right = win.get_mouse_down(MouseButton::Right);
     }
 }
 
+const TITLE: &str = "Mindset — F12: reset, F11: System Configuration, click: capture mouse";
+const TITLE_CAPTURED: &str = "Mindset — mouse captured: Ctrl+Shift+G releases";
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     m: &mut Machine,
     scale: usize,
     frames: Option<u64>,
     pad_log: bool,
+    mouse_grab: bool,
     mut bridge: Option<&mut crate::serial::TcpBridge>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
-    let scale = match scale {
-        0 | 1 => Scale::X1,
-        2 => Scale::X2,
-        _ => Scale::X4,
+    let (scale, factor) = match scale {
+        0 | 1 => (Scale::X1, 1.0),
+        2 => (Scale::X2, 2.0),
+        _ => (Scale::X4, 4.0),
     };
     let mut win = Window::new(
-        "Mindset — F12: reset, F11: System Configuration",
+        if crate::pointer::SUPPORTED {
+            TITLE
+        } else {
+            "Mindset — F12: reset, F11: System Configuration"
+        },
         H_VIS,
         V_VIS,
         WindowOptions {
@@ -163,8 +267,7 @@ pub fn run(
         },
     )
     .map_err(|e| e.to_string())?;
-    win.set_cursor_visibility(false);
-    let mut mouse = HostMouse::default();
+    let mut mouse = HostMouse::new(factor);
 
     #[cfg(feature = "gamepad")]
     let mut pads = match crate::gamepad::Gamepads::open() {
@@ -196,8 +299,17 @@ pub fn run(
                 m.board.keys.set(mk, true);
             }
         }
+        let ctrl_shift = |k: &[HK]| {
+            k.iter().any(|k| matches!(k, HK::LeftCtrl | HK::RightCtrl))
+                && k.iter()
+                    .any(|k| matches!(k, HK::LeftShift | HK::RightShift))
+        };
+        let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
         held = now_held;
-        mouse.poll(&win, m);
+        if mouse_grab && n == 0 {
+            mouse.grab(&mut win);
+        }
+        mouse.poll(&mut win, m, release);
         #[cfg(feature = "gamepad")]
         if let Some(p) = &mut pads {
             let j = p.poll();
