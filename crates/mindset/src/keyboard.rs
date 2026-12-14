@@ -2,9 +2,15 @@
 //! (MAME `keyscan()`, `rtl/mindset_kbd.sv`).
 //!
 //! The MCU drives a 16-bit select word {P2, P1}: bits 0..10 select key
-//! rows (active low), bit 15 low selects the mouse (bit 12 = axis X/Y,
-//! bit 11 = low/high nibble), bit 13 low selects the joystick. It reads
-//! the 9-bit result on BUS (bits 7..0) and T1 (bit 8).
+//! rows (active low); bit 13 low selects controller port A and bit 15 low
+//! port B (the BIOS's JOYSTICK/MOUSE-A and -B: INT EEh AH=1Fh returns
+//! A's switches in AL and its X/Y change in BX/CX, B's in AH and DX/SI).
+//! The MCU scans both ports the same way (bit 12 = axis X/Y, bit 11 =
+//! low/high nibble). A mouse answers with its counters and buttons, a
+//! switch joystick with its switch lines whatever the nibble. The FPGA
+//! core and MAME wire the joystick to A and the mouse to B; `mouse_on_a`
+//! swaps them. It reads the 9-bit result on BUS (bits 7..0) and T1
+//! (bit 8).
 
 /// A key position in the Mindset 11x9 matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +131,9 @@ pub struct KeyMatrix {
     pub mouse_left: bool,
     pub mouse_right: bool,
     pub joystick: u8,
+    /// The mouse is in port A and the joystick in port B (default: the
+    /// joystick in A, the mouse in B).
+    pub mouse_on_a: bool,
 }
 
 impl Default for KeyMatrix {
@@ -136,6 +145,7 @@ impl Default for KeyMatrix {
             mouse_left: false,
             mouse_right: false,
             joystick: 0,
+            mouse_on_a: false,
         }
     }
 }
@@ -170,7 +180,8 @@ impl KeyMatrix {
                 res &= row;
             }
         }
-        if src & (1 << 15) == 0 {
+        let (mouse_sel, joy_sel) = self.port_selects(src);
+        if mouse_sel {
             let cnt = if src & (1 << 12) != 0 {
                 self.mouse_x
             } else {
@@ -187,16 +198,27 @@ impl KeyMatrix {
                 | nib as u16;
             res &= w;
         }
-        if src & (1 << 13) == 0 {
+        if joy_sel {
             res &= 0x1C0 | (!(self.joystick as u16) & 0x3F);
         }
         res
     }
 
+    /// Whether select word `src` reads the (mouse, joystick).
+    fn port_selects(&self, src: u16) -> (bool, bool) {
+        let a = src & (1 << 13) == 0;
+        let b = src & (1 << 15) == 0;
+        if self.mouse_on_a {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
     /// Clear the mouse nibble just read (on `INS A,BUS` with mouse selected).
     pub fn bus_read(&mut self, p1: u8, p2: u8) {
         let src = (p2 as u16) << 8 | p1 as u16;
-        if src & (1 << 15) == 0 {
+        if self.port_selects(src).0 {
             let cnt = if src & (1 << 12) != 0 {
                 &mut self.mouse_x
             } else {
@@ -326,6 +348,26 @@ mod tests {
         assert_eq!(m.scan(sel as u8, (sel >> 8) as u8), 0x1FF & !0b101001);
         // Not selected: no effect.
         assert_eq!(m.scan(0xFF, 0xFF), 0x1FF);
+    }
+
+    #[test]
+    fn mouse_port_is_selectable() {
+        // Select words the BIOS's keyboard MCU uses: port A = bit 13 low,
+        // port B = bit 15 low; bit 12 high = X, bit 11 high = low nibble.
+        let a_x_lo: u16 = !(1 << 13);
+        let b_x_lo: u16 = !(1 << 15);
+        let rd = |m: &KeyMatrix, sel: u16| m.scan(sel as u8, (sel >> 8) as u8) & 0x3F;
+        let mut m = KeyMatrix::default();
+        m.mouse_move(3, 2);
+        // Default: mouse in B, idle joystick in A (all switch lines high).
+        assert_eq!(rd(&m, b_x_lo), 0x30 | 3);
+        assert_eq!(rd(&m, a_x_lo), 0x3F);
+        m.mouse_on_a = true;
+        assert_eq!(rd(&m, a_x_lo), 0x30 | 3);
+        assert_eq!(rd(&m, b_x_lo), 0x3F);
+        // Reading port A's nibble now clears the mouse counter.
+        m.bus_read(a_x_lo as u8, (a_x_lo >> 8) as u8);
+        assert_eq!(m.mouse_x, 0);
     }
 
     #[test]

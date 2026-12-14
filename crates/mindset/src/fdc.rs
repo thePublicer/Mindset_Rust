@@ -20,7 +20,9 @@
 //! head settles after a step (the drive's settle time). A drive's motor
 //! takes SPIN_UP to reach speed; until then ID fields are unreadable while
 //! index pulses still count, so an early read can fail with No Data. A
-//! command for a drive whose motor is off waits for the motor.
+//! command for a drive whose motor is off waits for the motor. Data bytes
+//! come every 32 us whatever the host does; one not taken (or, writing,
+//! not given) before the next is due ends the command with Overrun.
 
 use crate::timing::TU_PER_SEC;
 
@@ -512,7 +514,25 @@ impl Fdc {
                 self.st = St::Result;
             }
         }
+        // The next byte comes off (or must go onto) the disk one byte time
+        // after this one was due: if the host has not serviced it by then,
+        // the 765 stops with Overrun.
+        if matches!(self.st, St::RdXfer | St::WrXfer | St::FmtId)
+            && t >= self.byte_ready_at + BYTE_TIME
+        {
+            self.overrun(self.byte_ready_at + BYTE_TIME);
+        }
         self.update_drq();
+    }
+
+    /// End the transfer with Overrun (ST1 bit 4) at time `at`.
+    fn overrun(&mut self, at: u64) {
+        let base = self.cur_hd << 2 | self.cur_us;
+        let (c, h, r, n) = (self.cur_c, self.cur_h, self.cur_r, self.cur_n);
+        let now = self.now;
+        self.now = at;
+        self.result_now_int([0x40 | base, 0x10, 0, c, h, r, n]);
+        self.now = now;
     }
 
     fn update_drq(&mut self) {
@@ -1084,7 +1104,7 @@ impl Fdc {
     fn read_byte(&mut self, tc_pulse: bool) -> u8 {
         let v = self.buf[self.byte_i & 511];
         let hit_tc = self.tc_latched || tc_pulse;
-        self.byte_ready_at = self.now + BYTE_TIME;
+        self.byte_ready_at += BYTE_TIME;
         if hit_tc || self.byte_i + 1 >= self.sec_len {
             self.sector_done(hit_tc);
         } else {
@@ -1100,7 +1120,7 @@ impl Fdc {
         if hit_tc {
             self.tc_latched = true;
         }
-        self.byte_ready_at = self.now + BYTE_TIME;
+        self.byte_ready_at += BYTE_TIME;
         if hit_tc || self.byte_i + 1 >= self.sec_len {
             for b in &mut self.buf[self.byte_i + 1..] {
                 *b = 0;
@@ -1124,7 +1144,7 @@ impl Fdc {
             2 => self.cur_r = v,
             _ => self.cur_n = v,
         }
-        self.byte_ready_at = self.now + BYTE_TIME;
+        self.byte_ready_at += BYTE_TIME;
         if self.fmt_pos == 3 {
             self.fmt_pos = 0;
             self.buf = [self.fmt_fill; 512];
@@ -1140,7 +1160,7 @@ impl Fdc {
             } else {
                 self.fmt_idx += 1;
                 // The next sector's ID bytes, one pitch after this one's.
-                self.byte_ready_at = self.now + (Self::pitch(self.fmt_sc) - 3) * BYTE_TIME;
+                self.byte_ready_at += (Self::pitch(self.fmt_sc) - 4) * BYTE_TIME;
             }
         } else {
             self.fmt_pos += 1;
@@ -1394,6 +1414,48 @@ mod tests {
         assert_eq!(f.speed_at, [None, Some(600 * MS + SPIN_UP)]);
         f.ctrl_write(0x02, 700 * MS); // back to A: spins up again
         assert_eq!(f.speed_at[0], Some(700 * MS + SPIN_UP));
+    }
+
+    #[test]
+    fn late_read_overruns() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        spun(&mut f);
+        start_read(&mut f, 0, 1);
+        let t0 = f.byte_ready_at;
+        // Bytes 0 and 1 taken on time (one a little late: still in its
+        // window), then byte 2 is missed.
+        f.run_until(t0);
+        f.fifo_read(t0);
+        let t1 = t0 + BYTE_TIME + BYTE_TIME / 2;
+        f.run_until(t1);
+        assert_eq!(f.st, St::RdXfer);
+        f.fifo_read(t1);
+        // Byte 2 was due at t0 + 2 bytes; byte 3 comes at t0 + 3 bytes.
+        f.run_until(t0 + 3 * BYTE_TIME);
+        assert_eq!(f.st, St::Result);
+        assert_eq!(f.res[0] & 0xC0, 0x40);
+        assert_eq!(f.res[1], 0x10, "Overrun");
+        assert!(f.int);
+    }
+
+    #[test]
+    fn late_write_overruns() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk360());
+        spun(&mut f);
+        for b in [0x03, 0xDF, 0x03] {
+            f.fifo_write(b, 0);
+        }
+        // WRITE DATA C=0 H=0 R=1, non-DMA: no byte ever supplied.
+        for b in [0x45, 0x00, 0x00, 0x00, 0x01, 0x02, 0x09, 0x2A, 0xFF] {
+            f.fifo_write(b, 0);
+        }
+        let due = f.byte_ready_at;
+        f.run_until(due + BYTE_TIME - 1);
+        assert_eq!(f.st, St::WrXfer);
+        f.run_until(due + BYTE_TIME);
+        assert_eq!(f.res[1], 0x10, "Overrun (underrun on write)");
     }
 
     #[test]

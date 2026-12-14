@@ -87,6 +87,9 @@ Debug:
                         From that frame on, move the mouse dx,dy counts per frame
                         (dy positive = down) and hold buttons L and/or R; headless,
                         repeatable (e.g. 3000:4,0,L ... 3100:0,0)
+  --mouse-port a|b      Controller port the mouse is in (default b; the joystick
+                        is in the other). Programs that read only mouse A (INT EEh
+                        AH=1Fh BX/CX, e.g. tschak909's MOUSE.EXE) need a
   --mouse-grab          Capture the mouse pointer at startup (window; otherwise click
                         the window to capture it, Ctrl+Shift+G to release; macOS and
                         Windows, elsewhere the pointer is followed while over the window)
@@ -121,6 +124,7 @@ struct Args {
     hd_type: Option<u8>,
     rs232: Option<String>,
     rtc: Option<String>,
+    mouse_on_a: bool,
     rs232_baud: u32,
     rs232_log: bool,
     headless: bool,
@@ -155,6 +159,7 @@ fn parse_args() -> Result<Args, String> {
         hd_type: None,
         rs232: None,
         rtc: None,
+        mouse_on_a: false,
         rs232_baud: 9600,
         rs232_log: false,
         headless: false,
@@ -207,6 +212,13 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "--rtc" => a.rtc = Some(val("--rtc")?),
+            "--mouse-port" => {
+                a.mouse_on_a = match val("--mouse-port")?.to_ascii_lowercase().as_str() {
+                    "a" => true,
+                    "b" => false,
+                    v => return Err(format!("--mouse-port: {v} (a or b)")),
+                }
+            }
             "--rs232" => a.rs232 = Some(val("--rs232")?),
             "--rs232-baud" => {
                 a.rs232_baud = val("--rs232-baud")?
@@ -382,6 +394,7 @@ fn run() -> Result<(), String> {
         None => rtc_of(Local::now()),
     };
     m.board.rtc = Some(rtc);
+    m.board.keys.mouse_on_a = args.mouse_on_a;
     if let Some(p) = &args.nvram {
         if let Ok(d) = std::fs::read(p) {
             if d.len() >= 32 {

@@ -50,7 +50,7 @@ the FPGA core's reconstruction, not a measured response.
 2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
    and odd-address fetches still deliver 2 bytes.
 3. The floppy motor's spin-up time (500 ms) is a standard figure, not measured on a Mindset
-   drive, and the 765 never reports an overrun.
+   drive.
 4. The VDP samples registers once per line, so mid-line register writes are not visible.
 5. The DIV/IDIV divide-error return address follows the 8086 (next instruction); verify against
    real 80186 behaviour.
@@ -383,6 +383,31 @@ retried; DOS boots, Vyper, Odesta Chess, GW-BASIC (AT.BAS, SATURN.BAS, reading d
 13,804,261 instructions; Odesta Chess reaches its board later (between frames 3000 and 3600);
 Vyper's title tempo stays at 0.9975x.
 
+## Floppy overrun
+
+Data bytes used to wait for the host: a late DMA or CPU read just made the next byte later. Now
+they come every 32 us from the disk's own timing (one after another from the first byte of each
+sector's data field), and the 765 stops a READ/WRITE DATA or FORMAT with Overrun (ST0 40h, ST1
+10h, INT) when a byte is not taken, or on a write not given, before the next one is due. None of
+the floppy software tried (DOS boot, Vyper loading during play, Odesta Chess, GW-BASIC, SAMPLE2,
+DOS 2.11 FORMAT, SYSFONT writing) overruns. The DMA request is seen at the end of a CPU step and
+served at the start of the next, so a step longer than a byte time (~190 CPU clocks) could cause
+an overrun real hardware would not have; the GCP's HOLD time, charged in one piece when a blit
+starts, is the likeliest source, as real hardware interleaves DMA with the GCP's accesses. Effect:
+the DOS boot 13,804,261 -> 13,805,050 instructions.
+
+## Mouse port
+
+The keyboard MCU scans two controller ports the same way: select bit 13 low reads port A and bit
+15 low port B, each with the axis (bit 12) and nibble (bit 11) selects. The BIOS returns port A's
+switches in AL and its X/Y change in BX/CX, port B's in AH and DX/SI (INT EEh AH=1Fh, Developer's
+Guide 10-6). The FPGA core and MAME put a switch joystick on A and the mouse on B, so a program
+that reads only mouse A (tschak909's MOUSE.EXE on `mindset360.imd`: `dx = BX; dy = CX`) saw the
+idle joystick's lines (nibbles Fh: -1, -1) every time the mouse moved, and its cursor ran off the
+top left. `--mouse-port a` puts the mouse in port A and the joystick in B; MOUSE.EXE's cursor then
+follows the mouse (it does not clamp its own x/y, so it can leave the screen). Port B stays the
+default (PC Paintbrush and Vyper's joystick were tested that way).
+
 ## IMD disks take writes
 
 IMD images used to be mounted write-protected, because the emulator does not write IMD files
@@ -395,7 +420,8 @@ error". Now an IMD disk takes writes in memory; they are lost on exit (`--save-d
 `mindset360.imd` (a 360 KB DOS disk made with HxC, cylinders 40-41 empty) holds 12 Open Watcom C
 demo programs: BLT, BOXES, COLORBARS (run as `colorb~1` under DOS 2.11), DESTBUFF, FBDUMP, FONT,
 MOUSE, POLYGON, POLYLINE, SCENE, SYSFONT and VBI. All run (DOS on `dos.imd` in A:, the demo disk
-in B:). FBDUMP and SYSFONT write files to the disk, which needed the change above. DESTBUFF prints
+in B:); MOUSE needs `--mouse-port a` (see "Mouse port"). Their sources are tschak909's
+mindset-examples. FBDUMP and SYSFONT write files to the disk, which needed the change above. DESTBUFF prints
 "Width: 160 Height: 200" and exits.
 
 BLT is the program in tschak909's "BLITTER speed" video (the same 128-ghost pile, one BLT COPY
