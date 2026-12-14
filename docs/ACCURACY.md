@@ -53,7 +53,27 @@ the FPGA core's reconstruction, not a measured response.
    status changes are sampled on register accesses and baud ticks rather than every clock,
    and the TCP bridge exchanges bytes once per frame. SASI commands complete instantly, with no seek, rotation or
    controller overhead (the FPGA core does the same).
-7. Audio has only been checked against the RTL tests and the DOS beep; there is no recording
-   of real hardware to compare against.
+7. CPU speed: Vyper's title music is timed by CPU loops. Against `vyper-good-2.wav` (an
+   analog capture, apparently of real hardware) the pitches match to 0.3%, but the tempo is
+   ~7% fast here and ~13% fast in the FPGA core (note lengths 0.57 / 0.53 s vs 0.60 s).
+   Data-sheet clock counts ignore prefetch-queue stalls and other bus overhead, so real
+   80186 code runs slower; a bus/prefetch model would close the gap. See "Vyper audio" below.
 8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
    driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
+
+## Vyper audio comparison
+
+Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper-good-2.wav`
+(3 s, 48 kHz) and the MiSTer Verilator sim's `--wav`:
+
+| | Reference | This emulator | FPGA sim |
+|---|---|---|---|
+| Pitch (low voice) | 243.1 / 306.5 / 324.4 Hz | 242.8 / 305.9 / 323.8 Hz | 242.8 / 305.9 / 323.7 Hz |
+| Long note | 0.60 s | 0.57 s | 0.53 s |
+| Tempo vs reference | 1.00 | 1.07x | 1.13x |
+| RMS | 3334 (capture gain) | 6581 | 6607 |
+
+Slowing the emulated CPU by 7% makes the tempo match, while the GCP blit cost has no effect,
+so the tempo depends on instruction timing. The spectrum matches the FPGA sim within ~1 dB up to
+16 kHz. The reference is darker above 1 kHz and its channels differ by 2.7% in gain, so it went
+through an analog path (the board's real output stage and the capture) that neither core models.

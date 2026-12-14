@@ -13,9 +13,10 @@
 //! by the number of ticks it was held: the result is identical to the
 //! per-tick RTL accumulator.
 //!
-//! Host samples are taken from the 187.5 kHz filter output by
-//! point-sampling at the host rate (the filter has already removed
-//! everything above ~10 kHz by 49 dB).
+//! Host samples average the 187.5 kHz filter outputs that fall in each
+//! host sample period, like the MiSTer simulator's WAV recorder. Plain
+//! point-sampling would fold the residue above 24 kHz back into the
+//! audible band (~30 dB more energy at 16-24 kHz in Vyper's music).
 
 use crate::timing::TU_SNDMCU;
 
@@ -99,6 +100,9 @@ pub struct Audio {
     /// Host output rate; 0 (the default) disables sample generation.
     rate: u32,
     frac: u32,
+    /// Sum and count of filter outputs in the current host sample.
+    sum: [i64; 2],
+    n: i64,
     out: Vec<[i16; 2]>,
 }
 
@@ -118,6 +122,8 @@ impl Audio {
             tick: 0,
             rate: 0,
             frac: 0,
+            sum: [0; 2],
+            n: 0,
             out: Vec::new(),
         }
     }
@@ -131,6 +137,8 @@ impl Audio {
     pub fn set_rate(&mut self, rate: u32) {
         self.rate = rate;
         self.frac = 0;
+        self.sum = [0; 2];
+        self.n = 0;
     }
 
     pub fn rate(&self) -> u32 {
@@ -173,12 +181,18 @@ impl Audio {
                 };
             }
             if self.rate != 0 {
+                let l = self.ob.output();
+                let r = if self.stereo_en { self.st.output() } else { l };
+                self.sum[0] += l as i64;
+                self.sum[1] += r as i64;
+                self.n += 1;
                 self.frac += self.rate;
                 if self.frac >= FILTER_RATE {
                     self.frac -= FILTER_RATE;
-                    let l = self.ob.output();
-                    let r = if self.stereo_en { self.st.output() } else { l };
-                    self.out.push([l, r]);
+                    let avg = |v: i64| (v / self.n) as i16;
+                    self.out.push([avg(self.sum[0]), avg(self.sum[1])]);
+                    self.sum = [0; 2];
+                    self.n = 0;
                 }
             }
         }

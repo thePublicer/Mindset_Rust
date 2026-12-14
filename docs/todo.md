@@ -22,6 +22,10 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 
 ## Hardware still missing
 
+- [ ] **80186 bus/prefetch timing**: Vyper's loop-timed music runs ~7% fast against a real
+      recording (see ACCURACY.md, "Vyper audio"). Model prefetch-queue stalls and bus cycles,
+      then re-check the tempo and the 14,698,613 DOS boot count.
+
 - [ ] **SASI timing**: commands complete instantly (as in the FPGA core); a real Xebec has
       seek/rotation delays and the cart's ~24 s cold-boot drive scan.
 - [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
