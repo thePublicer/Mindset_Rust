@@ -19,7 +19,7 @@ follows MAME's `mindset.cpp`.
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
-| Joystick | Working | Verified in Vyper (steering and fire, via `--joy`); host gamepads via gilrs (D-pad/left stick, A/X = B1, B/Y = B2), not yet tried with a physical pad |
+| Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads via gilrs: D-pad (buttons or hat), left stick, A/X = B1, B/Y = B2, all connected pads merged; not yet tried with a physical pad |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
 | RS-232 | Not yet | Slot 1 reads as empty |
