@@ -19,7 +19,7 @@ follows MAME's `mindset.cpp`.
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
-| Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; click the window to capture the pointer (Ctrl+Shift+G releases; macOS and Windows), elsewhere motion over the window is followed; play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
+| Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; click the window to capture the pointer (Ctrl+Shift+G releases; macOS and Windows), elsewhere motion over the window is followed; capture and release play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
