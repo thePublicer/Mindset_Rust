@@ -26,6 +26,11 @@ pub trait Bus {
     fn mem_wait(&mut self, _addr: u32) -> u32 {
         0
     }
+    /// Extra wait-state clocks the board adds to a prefetch (code fetch)
+    /// bus cycle at `addr` (default: none). Must not change state.
+    fn fetch_wait(&mut self, _addr: u32) -> u32 {
+        0
+    }
     /// Clocks the CPU was held off the bus during the last step by
     /// another bus master that completes synchronously (e.g. a blitter
     /// that holds the I/O acknowledge). Read-and-clear.

@@ -43,8 +43,9 @@ the FPGA core's reconstruction, not a measured response.
 
 ## Known gaps (most important first)
 
-1. GCP blit duration is a guess (`GCP_CLOCKS_PER_OP` in `board.rs`): MAME runs it instantly,
-   real timing is undocumented.
+1. GCP blit duration (`GCP_CLOCKS_PER_OP` in `board.rs`, 4 CPU clocks per 16-bit memory
+   operation) is fitted to one real-hardware video, not documented: see "GCP speed from The 8-Bit
+   Guy's video". MAME runs blits instantly, the FPGA at ~1 clock per operation.
 2. The prefetch model is approximate: a prefetch in progress does not delay an EU bus cycle,
    odd-address fetches still deliver 2 bytes, and no wait states are applied.
 3. The FDC has no rotational latency or head-settle time.
@@ -126,7 +127,7 @@ interrupt reset). The GCP's INTR pin is "-RHB INTR" (10K pull-up); it goes to th
 GCP interrupt. The I/O map calls 8300-831E "RHB CHANNEL ATTN." The GCP's BUSY pin drives the 80186's
 TEST pin through an inverter, so the CPU runs on during a blit and the BIOS's WAIT instructions
 (before it rewrites the packet) stall until the GCP is idle. That is modelled: a command's memory
-effects happen when it is started, but its status bits and INTR come when its busy time is up (1 CPU clock per 16-bit operation, `GCP_CLOCKS_PER_OP`), and
+effects happen when it is started, but its status bits and INTR come when its busy time is up (`GCP_CLOCKS_PER_OP` CPU clocks per 16-bit operation; 1 when this was added, now 4), and
 WAIT holds until then. The FPGA core instead holds the CPU's I/O cycle for the whole blit, as this
 emulator did before. Effect: SAMPLE2 runs 2.7% more instructions in 2700 frames, SATURN 3.6%,
 AT.BAS runs 90 collision checks in 12,000 frames instead of 77, the DOS boot +1,797 instructions;
@@ -202,14 +203,53 @@ transfers. The BIOS programs:
 So memory runs without wait states, while every I/O access to the board's peripherals takes 3
 extra clocks (8000h-81FFh) or 1 (8200h-837Fh). As on the chip, UCS works from reset (FFC00h-FFFFFh,
 3 wait states) and LCS, MCS and PCS only once their registers are written (MCS and PCS also need
-MPCS). Cartridges (80000h-9FFFFh, C0000h-DFFFFh) have no chip select; their 0/1 wait state
-(Developer's Guide 8-1, set by ROM/RAM CART STATUS) is board hardware on READY and is not
-modelled. Not modelled either: wait states in prefetch cycles (code runs from 0-wait UCS/LCS once
-the BIOS has set them, so only the first few instructions after reset are affected) and in
-interrupt acknowledge cycles. Effect: the DOS boot 14,045,250 -> 14,050,653 instructions (more
+MPCS). Cartridges (80000h-9FFFFh, C0000h-DFFFFh) have no chip select; their wait state is board
+hardware on READY (see "Cartridge wait states"). Not modelled: wait states in interrupt acknowledge
+cycles. Effect: the DOS boot 14,045,250 -> 14,050,653 instructions (more
 polling time), SAMPLE2 +0.02%, SATURN +0.10%; Vyper's tempo against the real-hardware recording
 stays at 1.00x (0.9975x, within the 0.25% step) and the match improves (correlation 0.68 ->
 0.75).
+
+## Cartridge wait states
+
+The Developer's Guide (8-1) gives cartridges 0 or 1 wait states, chosen by ROM/RAM CART STATUS
+(INT EEh AH=14h). That BIOS call sends the System 8042 command EBh (wait) or E3h (no wait) through
+port 8280h, and the 8042 firmware copies the command byte to its port 2. The schematic (sheet 6)
+wires P2.3 of the 8042 (U17) as "+CART WAIT", which presets U15 (74LS74) in the "Cart ready
+generator" (sheet 24); U15's Q, ORed in U57 (74LS32), makes +CART RDY, holding READY low for one
+clock of each bus cycle in the cartridge windows. Modelled: with P2.3 high every CPU access,
+prefetch and DMA cycle at 80000h-9FFFFh or C0000h-DFFFFh takes 1 extra clock (`Board::cart_wait`).
+The 8042's port 2 resets high, so cartridge code run before the BIOS's E3h (the cart directory
+scan) waits; the boot ends with E3h (no wait), so running DOS is not affected.
+
+Prefetch cycles now take wait states too: `Bus::fetch_wait` and the chip-select waits for the
+code's range lengthen each 4-clock prefetch bus cycle (`Cpu::biu`), so code run from cartridges
+with the wait on, or from UCS before the BIOS clears its 3 reset waits, slows down. DMA memory
+cycles also add the board's waits (cartridge, frame-buffer contention). Effect: the DOS boot
+14,050,653 -> 14,050,741 instructions together with the GCP change below (+1,032 for these waits
+alone).
+
+## GCP speed from The 8-Bit Guy's video
+
+The 8-Bit Guy's "Mindset-The graphics workstation you've never heard of!" (2019, real Mindset,
+CGA monitor) runs GW-BASIC's SATURN.BAS from 9:28. Its pre-render draws a view, GETs it and clears
+the screen 14 times; the clears come every 0.583 s in the video (6 periods, 30 fps). The same
+program here:
+
+| `GCP_CLOCKS_PER_OP` | 1 | 2 | 4 |
+|---|---|---|---|
+| Seconds per view | 0.542 | 0.567 | 0.584 |
+
+The CPU side is pinned by Vyper's tempo (1.000x), so the 7% gap at 1 clock is GCP time (CLS and the
+fills are big blits). 4 clocks, one bus cycle per 16-bit access, matches. Vyper in the same video
+(10:55) redraws every 6 fields (~10 Hz); here it redraws every 5-6 at 1 clock, every 6 at 2 and 4.
+The BLITTER-speed test below disagrees somewhat: at 4 clocks `tools/blt128.asm` does 174 passes
+per 10 s, 0.86x its 1-clock rate, where the video fit put real hardware at 0.97x (but only within
+0.8x-1.2x). The video also says the Mindset has 64 KB base RAM, 16 colours on a CGA monitor, and
+that GW-BASIC's objects keep moving after Ctrl-C (the GCP runs them on its own), which the
+emulator does. Effect of 4 clocks: SAMPLE2 -5.3% instructions in 2700 frames (22,604,433),
+SATURN -7.9% (34,073,425), the DOS boot -944 instructions (the logo is its only blit work); AT.BAS 66 collision
+hits in 12,000 frames; Vyper's title tempo stays at 0.9975x.
 
 ## Blitter speed vs real hardware
 
@@ -230,7 +270,8 @@ The best time-scale fit puts real hardware at 0.97x the emulator's speed, with t
 doubling at 0.8x or 1.2x: the emulator's BIOS + GCP blit path (~20 passes of 128 ghosts per
 second, ~2,600 blits/s) matches real hardware within about 10%. The test is dominated by the
 BIOS's per-blit software (GCP_CLOCKS_PER_OP 1 -> 2 -> 4 only moves it 20 -> 19 -> 17 passes/s), so
-it bounds the GCP's own speed only loosely (roughly 3 CPU clocks per memory operation at most).
+it bounds the GCP's own speed only loosely; SATURN.BAS bounds it better (see above: 4 clocks,
+174 passes per 10 s here).
 Unknowns: the demo's own per-pass overhead (C `rand()` and its loop), its exact region and ghost
 image, and the camera's exposure.
 

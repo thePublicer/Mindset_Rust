@@ -713,6 +713,13 @@ impl Pcb {
             }
         };
         clocks += cycles(src) * waits(src_io, src) + cycles(dst) * waits(dst_io, dst);
+        // Board wait states (READY) on memory cycles.
+        if !src_io {
+            clocks += cycles(src) * bus.mem_wait(src & 0xFFFFE);
+        }
+        if !dst_io {
+            clocks += cycles(dst) * bus.mem_wait(dst & 0xFFFFE);
+        }
 
         let data = if word {
             if src & 1 == 0 {

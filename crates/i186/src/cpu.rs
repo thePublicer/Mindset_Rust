@@ -246,6 +246,9 @@ pub struct Cpu {
     /// Bus clocks a DMA transfer took at the start of this step, which
     /// the execution unit overlaps with its own work (prefetch model).
     pub(crate) dma_bus: u32,
+    /// Wait states in a prefetch bus cycle from the code's current range
+    /// (chip select + board READY), set at the start of each step.
+    fetch_wait: u32,
 }
 
 impl Default for Cpu {
@@ -274,6 +277,7 @@ impl Cpu {
             queue: 0,
             partial: 0,
             dma_bus: 0,
+            fetch_wait: 0,
         };
         c.reset();
         c
@@ -707,6 +711,10 @@ impl Cpu {
             }
         }
         self.inhibit = false;
+        if self.prefetch_model {
+            let code = lin(self.sregs[CS], self.ip);
+            self.fetch_wait = s.pcb.mem_waits(code) + s.bus.fetch_wait(code);
+        }
         if self.halted {
             self.biu(0, 4, 0);
             return 4;
@@ -748,7 +756,8 @@ impl Cpu {
     /// clocks that consumed `used` code bytes and ran `bus` EU bus cycles.
     /// Returns the extra clocks the EU waited for code bytes.
     ///
-    /// The 80186 prefetches a word (one 4-clock bus cycle) whenever the
+    /// The 80186 prefetches a word (one 4-clock bus cycle, longer by the
+    /// code range's wait states: `fetch_wait`) whenever the
     /// bus is idle and its 6-byte queue has 2 bytes free. Data-sheet
     /// clocks assume the bytes are already queued. Here the EU waits for
     /// the opcode and ModRM byte before it starts; displacement and
@@ -762,6 +771,8 @@ impl Cpu {
     /// few bytes queued to start, for the whole transfer).
     fn biu(&mut self, used: u32, clocks: u32, bus: u32) -> u32 {
         let mut stall = 0;
+        // A prefetch bus cycle: 4 clocks plus its wait states.
+        let cyc = 4 + self.fetch_wait;
         let mut dma = std::mem::take(&mut self.dma_bus);
         let head = used.min(2);
         if self.queue < head && dma > 0 {
@@ -769,7 +780,7 @@ impl Cpu {
             dma = 0;
         }
         while self.queue < head {
-            stall += 4 - self.partial;
+            stall += cyc - self.partial;
             self.partial = 0;
             self.queue += 2;
         }
@@ -785,10 +796,10 @@ impl Cpu {
         let mut tail = used - head;
         while tail > 0 {
             if self.queue == 0 {
-                if idle >= 4 {
-                    idle -= 4;
+                if idle >= cyc {
+                    idle -= cyc;
                 } else {
-                    stall += 4 - idle;
+                    stall += cyc - idle;
                     idle = 0;
                 }
                 self.queue += 2;
@@ -797,11 +808,15 @@ impl Cpu {
             self.queue -= n;
             tail -= n;
         }
-        while idle >= 4 && self.queue <= 4 {
+        while idle >= cyc && self.queue <= 4 {
             self.queue += 2;
-            idle -= 4;
+            idle -= cyc;
         }
-        self.partial = if self.queue <= 4 { idle.min(3) } else { 0 };
+        self.partial = if self.queue <= 4 {
+            idle.min(cyc - 1)
+        } else {
+            0
+        };
         stall
     }
 
@@ -1932,6 +1947,53 @@ mod tests {
         fn test_wait(&mut self) -> u32 {
             std::mem::take(&mut self.busy)
         }
+    }
+
+    /// RAM whose code fetches take `fw` wait states.
+    struct SlowCode {
+        ram: Ram,
+        fw: u32,
+    }
+    impl Bus for SlowCode {
+        fn mem_read(&mut self, a: u32, s: u8) -> u16 {
+            self.ram.mem_read(a, s)
+        }
+        fn mem_write(&mut self, a: u32, s: u8, d: u16) {
+            self.ram.mem_write(a, s, d)
+        }
+        fn io_read(&mut self, p: u16, s: u8) -> u16 {
+            self.ram.io_read(p, s)
+        }
+        fn io_write(&mut self, p: u16, s: u8, d: u16) {
+            self.ram.io_write(p, s, d)
+        }
+        fn fetch_wait(&mut self, _a: u32) -> u32 {
+            self.fw
+        }
+    }
+
+    #[test]
+    fn prefetch_cycles_take_wait_states() {
+        // 32 x mov ax,imm16: the BIU delivers 2 bytes per bus cycle, so
+        // each 3-byte instruction takes 1.5 bus cycles: 6 clocks with no
+        // wait state, 7.5 with one.
+        let run = |fw: u32| {
+            let mut bus = SlowCode {
+                ram: Ram {
+                    mem: vec![0; 0x100000],
+                    io: vec![],
+                },
+                fw,
+            };
+            let code = [0xB8, 0x34, 0x12].repeat(32);
+            bus.ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            let mut chip = I186::new();
+            chip.cpu.sregs = [0, 0x0100, 0, 0];
+            chip.cpu.ip = 0;
+            (0..32).map(|_| chip.step(&mut bus)).skip(8).sum::<u32>()
+        };
+        assert_eq!(run(0), 24 * 6);
+        assert_eq!(run(1), 24 * 15 / 2);
     }
 
     #[test]

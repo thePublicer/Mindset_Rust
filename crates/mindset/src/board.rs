@@ -33,15 +33,17 @@ pub struct Rtc {
 
 /// GCP busy time per 16-bit memory operation, in CPU clocks.
 ///
-/// MAME runs the blit instantly; the FPGA runs it at 28.6 MHz with a
-/// one-clock BRAM. Real GCP timing is undocumented, so this models the
-/// FPGA (~1 CPU clock per 16-bit operation) until measured on hardware.
+/// MAME runs the blit instantly and the FPGA at ~1 CPU clock per
+/// operation (28.6 MHz, one-clock BRAM). 4 = one 8086-style bus cycle
+/// (the 80186's own bus cycle is 4 clocks), and matches real
+/// hardware: SATURN.BAS pre-renders a view every 0.583 s in The 8-Bit
+/// Guy's video, 0.584 s here (0.542 s at 1). See ACCURACY.md.
 ///
 /// The CPU runs on meanwhile (the GCP's BUSY pin drives the 80186's TEST
 /// pin, so WAIT stalls until it is done). Bus contention: each GCP access
 /// outside the frame buffer holds the CPU (HOLD) for this long, and each
 /// CPU frame-buffer access during a frame-buffer command waits this long.
-pub const GCP_CLOCKS_PER_OP: u32 = 1;
+pub const GCP_CLOCKS_PER_OP: u32 = 4;
 
 /// One display read-processor fetch on the graphics bus: two ticks of the
 /// arbiter's ~7 MHz clock (assumed; the RP's bus timing is undocumented).
@@ -408,6 +410,17 @@ impl Board {
         overlap
     }
 
+    /// Cartridge wait state (sheet "Cart ready generator"): with the System
+    /// 8042's P2.3 "+CART WAIT" high, U15 holds READY low for one clock of
+    /// every bus cycle in the cartridge windows (80000h-9FFFFh,
+    /// C0000h-DFFFFh). The BIOS sets it from the cartridge's directory
+    /// flags (ROM/RAM CART STATUS, INT EEh AH=14h: 8042 commands EBh/E3h).
+    fn cart_wait(&self, addr: u32) -> u32 {
+        let top = (addr >> 16) & 0xF;
+        let cart = matches!(top, 0x8 | 0x9 | 0xC | 0xD);
+        (cart && self.sys.p2_pins() & 0x08 != 0) as u32
+    }
+
     fn is_vram(&self, a: u32) -> bool {
         if self.vram_128k {
             (0xA0000..0xC0000).contains(&a)
@@ -676,7 +689,7 @@ impl Bus for Board {
     /// finishes that much later.
     fn mem_wait(&mut self, addr: u32) -> u32 {
         if !self.is_vram(addr & 0xFFFFE) {
-            return 0;
+            return self.cart_wait(addr);
         }
         // Display read processor: a CPU access during its fetch window
         // waits, on average, half an RP cycle times the RP's bus share.
@@ -697,6 +710,10 @@ impl Bus for Board {
         } else {
             0
         }
+    }
+
+    fn fetch_wait(&mut self, addr: u32) -> u32 {
+        self.cart_wait(addr)
     }
 
     fn take_stall(&mut self) -> u32 {
@@ -827,6 +844,20 @@ mod tests {
         setup_blit(&mut b, 0xBB000); // source in VRAM
         b.io_wr(0x8300, WORD, 0);
         assert_eq!(b.take_stall(), 0);
+    }
+
+    #[test]
+    fn cartridge_wait_state() {
+        let mut b = Board::new();
+        // The System 8042's port 2 resets high: "+CART WAIT" is on.
+        assert_eq!(b.mem_wait(0x80000), 1);
+        assert_eq!(b.mem_wait(0x9FFFE), 1);
+        assert_eq!(b.mem_wait(0xC0000), 1);
+        assert_eq!(b.fetch_wait(0xD1234), 1);
+        // System RAM and ROM never wait for it.
+        assert_eq!(b.mem_wait(0x01000), 0);
+        assert_eq!(b.mem_wait(0xF8000), 0);
+        assert_eq!(b.fetch_wait(0xA0000), 0);
     }
 
     #[test]
