@@ -12,6 +12,7 @@ use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
 use crate::iotrap::IoTrap;
 use crate::keyboard::KeyMatrix;
+use crate::sasi::Sasi;
 use crate::timing::*;
 use crate::vdp::Vdp;
 
@@ -48,6 +49,8 @@ pub struct Board {
     pub bios: Vec<u8>,
     /// Front cartridge slots 1 (left, 0x80000) and 2 (right, 0xC0000).
     pub carts: [Cart; 2],
+    /// Slot 2 SASI hard disk module (fitted when a disk is mounted).
+    pub sasi: Sasi,
 
     pub vdp: Vdp,
     pub gcp: Gcp,
@@ -105,6 +108,7 @@ impl Board {
             vram: vec![0; 128 * 1024],
             bios: vec![0xFF; 64 * 1024],
             carts: [Cart::new(0x10000), Cart::new(0x8000)],
+            sasi: Sasi::new(),
             vdp: Vdp::new(),
             gcp: Gcp::default(),
             iotrap: IoTrap::new(),
@@ -140,6 +144,7 @@ impl Board {
         self.kbd.reset();
         self.nv_restored = false;
         self.audio.reset();
+        self.sasi.reset();
         self.sys_t = self.now;
         self.snd_t = self.now;
         self.stereo_t = self.now;
@@ -395,7 +400,18 @@ impl Board {
                     self.stereo.host_read(a0) as u16
                 }
             }
-            0x80C0..=0x813F => 0, // RS-232 / SASI modules: not fitted
+            0x80C0..=0x80FF => 0, // RS-232 module: not fitted
+            0x8100..=0x813F => {
+                // The slot drives {0x00, data} for any lane; only a
+                // low-lane read strobes the controller.
+                let id = self.module_id_mode();
+                let reg = (port >> 4) as u8;
+                if lo {
+                    self.sasi.read(reg, id) as u16
+                } else {
+                    self.sasi.peek(reg, id) as u16
+                }
+            }
             0x8280..=0x8283 if lo => self.sys.host_read(a0) as u16,
             0x82A0..=0x82A3 if lo => self.snd.host_read(a0) as u16,
             0x8300 | 0x8301 => 0,
@@ -422,6 +438,10 @@ impl Board {
                 if self.stereo_en && !self.module_id_mode() {
                     self.stereo.host_write(a0, b);
                 }
+            }
+            0x8100..=0x813F if lo => {
+                let id = self.module_id_mode();
+                self.sasi.write((port >> 4) as u8, b, id);
             }
             0x8280..=0x8283 if lo => self.sys.host_write(a0, b),
             0x82A0..=0x82A3 if lo => self.snd.host_write(a0, b),

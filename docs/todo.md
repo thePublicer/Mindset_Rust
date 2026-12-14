@@ -13,18 +13,22 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 - [x] Cartridge NVRAM (pure + 4 KB hybrid, save files), split LO/HI EPROM loading; Hard Disk
       BIOS v1.02 installs; NV-RAMDISK formats and keeps files across runs
 - [x] Host gamepad -> joystick (gilrs); `--type` scripted keyboard input
+- [x] SASI hard disk (Slot 2): boots DOS from `C:` with the Hard Disk BIOS v1.02 cart, writes
+      persist; Mindset II BIOS detects the drive
+- [x] Joystick verified in Vyper (steering + fire, `--joy`)
 
 ## Hardware still missing
 
-- [ ] **SASI hard disk** (Slot 2, 0x8100): port `mindset_sasi.sv`, Xebec geometry types 0/2/3,
-      `--hd <img>`; the Mindset II BIOS has the fixed-disk code built in.
+- [ ] **SASI timing**: commands complete instantly (as in the FPGA core); a real Xebec has
+      seek/rotation delays and the cart's ~24 s cold-boot drive scan.
 - [ ] **RS-232 module** (Slot 1, 0x80C0): INS8250 port, loopback and TCP bridge like the
       MiSTer simulator.
 - [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
       FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
       cart is addressed (banking?) and model it.
 - [ ] **Mouse** host input (the matrix decodes it; the window does not feed it yet).
-- [ ] **Gamepad on real hardware**: test with a connected pad and joystick-driven software.
+- [ ] **Physical gamepad**: the joystick path is verified with `--joy`, but the gilrs mapping
+      has not been tried with a real pad.
 
 ## Accuracy
 
@@ -41,7 +45,10 @@ than guessing, and record any deliberate deviation in `ACCURACY.md`.
 
 - [ ] GW-BASIC (A: = DOS, B: = `GWB1.IMD`), including `SOUND` / `PLAY`
 - [ ] `sound_editor.exe` (needs a FAT image with it on, or host-folder disk support)
-- [ ] Hard Disk BIOS `X217` (x1.27) cart, and both carts with a SASI disk once Slot 2 exists
+- [ ] Hard Disk BIOS `X217` (x1.27) cart with a 306x8x17 image; Mindset II booting `C:`
+      (needs an image partitioned with its 306-cylinder geometry)
+- [ ] `HFORMAT` / `FDISK` on a blank image; 10 MB and 57 MB geometries
+- [ ] Audio vs. the existing Vyper recordings (`vyper-good-*.wav`)
 - [ ] `PCPB1.IMD`
 - [ ] Lumena, 4-Point Graphics, Time Arts, Art Designer, Mindset demos
 - [ ] Stereo-aware software with `--stereo` (L/R separation)

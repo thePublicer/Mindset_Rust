@@ -42,6 +42,10 @@ Machine:
   --floppy-a <img>      Drive A: raw .IMG/.DSK (160 KB-1.44 MB) or ImageDisk .IMD
   --floppy-b <img>      Drive B:
   --save-disks          Write modified raw floppy images back on exit
+  --hd <img>            Slot 2 SASI hard disk C: (raw .hdv/.img; type from size:
+                        <=12 MB 306x4x17, <=30 MB 612x4x17, else 841x8x17).
+                        Written back on exit if changed
+  --hd-readonly         Mount the hard disk write-protected
 
 Run mode:
   --headless            No window
@@ -50,6 +54,8 @@ Run mode:
   --type <frame>:<text> Type text from that frame on (\\n = Return, \\e = Esc,
                         \\t = Tab); headless, repeatable
   --scale <n>           Window scale (default 1)
+  --joy <frame>:<keys>  Set the joystick from that frame on: any of U D L R 1 2
+                        (empty = centred); headless, repeatable
   --mute                No host audio output
   --wav <file>          Record the audio output to a 16-bit stereo WAV
 
@@ -82,11 +88,14 @@ struct Args {
     cart: [CartArgs; 2],
     floppy: [Option<PathBuf>; 2],
     save_disks: bool,
+    hd: Option<PathBuf>,
+    hd_readonly: bool,
     headless: bool,
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
     scale: usize,
     typing: Vec<(u64, String)>,
+    joy: Vec<(u64, u8)>,
     mute: bool,
     wav: Option<PathBuf>,
     trace: bool,
@@ -105,11 +114,14 @@ fn parse_args() -> Result<Args, String> {
         cart: Default::default(),
         floppy: [None, None],
         save_disks: false,
+        hd: None,
+        hd_readonly: false,
         headless: false,
         frames: None,
         screenshot: None,
         scale: 1,
         typing: Vec::new(),
+        joy: Vec::new(),
         mute: false,
         wav: None,
         trace: false,
@@ -139,6 +151,8 @@ fn parse_args() -> Result<Args, String> {
             "--floppy-a" => a.floppy[0] = Some(val("--floppy-a")?.into()),
             "--floppy-b" => a.floppy[1] = Some(val("--floppy-b")?.into()),
             "--save-disks" => a.save_disks = true,
+            "--hd" => a.hd = Some(val("--hd")?.into()),
+            "--hd-readonly" => a.hd_readonly = true,
             "--headless" => a.headless = true,
             "--frames" => {
                 a.frames = Some(
@@ -162,6 +176,25 @@ fn parse_args() -> Result<Args, String> {
                     .replace("\\e", "\x1b")
                     .replace("\\t", "\t");
                 a.typing.push((f, t));
+            }
+            "--joy" => {
+                use mindset::keyboard::joy;
+                let v = val("--joy")?;
+                let (f, t) = v.split_once(':').ok_or("--joy needs <frame>:<keys>")?;
+                let f = f.parse().map_err(|e| format!("--joy frame: {e}"))?;
+                let mut bits = 0;
+                for c in t.chars() {
+                    bits |= match c.to_ascii_uppercase() {
+                        'U' => joy::UP,
+                        'D' => joy::DOWN,
+                        'L' => joy::LEFT,
+                        'R' => joy::RIGHT,
+                        '1' => joy::B1,
+                        '2' => joy::B2,
+                        _ => return Err(format!("--joy: unknown '{c}' (use U D L R 1 2)")),
+                    };
+                }
+                a.joy.push((f, bits));
             }
             "--mute" => a.mute = true,
             "--wav" => a.wav = Some(val("--wav")?.into()),
@@ -294,6 +327,20 @@ fn run() -> Result<(), String> {
             m.board.fdc.drives[i] = Some(d);
         }
     }
+    if let Some(p) = &args.hd {
+        let d = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if d.len() < 512 {
+            return Err(format!("{}: too small for a hard disk image", p.display()));
+        }
+        let hd = mindset::sasi::HardDisk::new(d, args.hd_readonly);
+        eprintln!(
+            "C: {} (SASI {}{})",
+            p.display(),
+            hd.type_name(),
+            if hd.readonly { ", read-only" } else { "" }
+        );
+        m.board.sasi.disk = Some(hd);
+    }
     eprintln!(
         "Mindset {}: {} KB RAM, {} KB VRAM, {} KB BIOS",
         if m.board.bios_64k {
@@ -346,6 +393,9 @@ fn run() -> Result<(), String> {
                 if !bad.is_empty() {
                     eprintln!("--type: no key for {bad:?}");
                 }
+            }
+            if let Some((_, j)) = args.joy.iter().rev().find(|(at, _)| *at == f) {
+                m.board.keys.joystick = *j;
             }
             typer.frame(&mut m.board.keys);
             m.run_frame();
@@ -402,6 +452,12 @@ fn run() -> Result<(), String> {
                     eprintln!("wrote {}", p.display());
                 }
             }
+        }
+    }
+    if let (Some(p), Some(hd)) = (&args.hd, &m.board.sasi.disk) {
+        if hd.dirty {
+            std::fs::write(p, &hd.data).map_err(|e| format!("{}: {e}", p.display()))?;
+            eprintln!("wrote {}", p.display());
         }
     }
     for (i, ca) in args.cart.iter().enumerate() {

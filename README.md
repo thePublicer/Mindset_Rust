@@ -19,12 +19,14 @@ follows MAME's `mindset.cpp`.
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, Vyper/Chess/GW-BASIC layouts |
 | I/O trap | Working | PC-speaker emulation verified (DOS `echo ^G` beeps) |
 | Keyboard input | Working | Matrix + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
-| Joystick | Wired | Host gamepad via gilrs (D-pad/left stick, A/X = B1, B/Y = B2); matrix bits unit-tested, no pad tested yet |
+| Joystick | Working | Verified in Vyper (steering and fire, via `--joy`); host gamepads via gilrs (D-pad/left stick, A/X = B1, B/Y = B2), not yet tried with a physical pad |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
-| RS-232, SASI hard disk | Not yet | Slots read as empty |
+| SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
+| RS-232 | Not yet | Slot 1 reads as empty |
 
 Verified headless: M1001 v1.7 and Mindset II v2.10 POST, the animated logo, MS-DOS 2.11 to
-the prompt, and Odesta Chess 7.0 (copy-protected) to its board screen.
+the prompt from floppy and from hard disk, Odesta Chess 7.0 (copy-protected) to its board
+screen, and Vyper in play with joystick control.
 
 ## Build
 
@@ -56,7 +58,19 @@ Run `A:NVWPFMT` once to format it. The Hard Disk BIOS cartridge loads from its t
 `--cart1-lo Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin --cart1-hi Mindset-HardDisk-Cart-HI-U1-27C64-0375.bin`
 (add `--cart1-nvram-file` for its 4 KB NVRAM).
 
-Headless runs can type: `--type '1800:dir\n'` types `dir` and Return from frame 1800.
+Hard disk `C:` (Slot 2 SASI; the M1001 needs the Hard Disk BIOS cart, the Mindset II BIOS
+has it built in):
+
+```bash
+./target/release/mindset --bios boot.rom --hd c.hdv \
+  --cart1-lo Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin --cart1-hi Mindset-HardDisk-Cart-HI-U1-27C64-0375.bin
+```
+
+The image is written back on exit if it changed (`--hd-readonly` to prevent that). A blank
+20 MB disk: `truncate -s 21307392 c.hdv`.
+
+Headless runs can type and use the joystick: `--type '1800:dir\n'` types `dir` and Return from frame 1800,
+`--joy 2800:L1` holds left + button 1 from frame 2800 (`--joy 3000:` releases).
 
 Sound plays through the default output device (`--mute` to turn it off); `--wav out.wav`
 records it, headless too. `--help` lists every option. In the window, F11 is the Mindset
@@ -68,7 +82,7 @@ System Configuration key and F12 resets.
 |---|---|
 | `crates/i186` | 80186 chip: CPU core + Peripheral Control Block, `Bus` trait |
 | `crates/mcs48` | MCS-48 / UPI-41A microcontroller core |
-| `crates/mindset` | Board: memory/I/O decode, cartridges, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
+| `crates/mindset` | Board: memory/I/O decode, cartridges, SASI, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
 | `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, gilrs gamepad, WAV writer |
 
 See `docs/ACCURACY.md` for the timing model and known gaps, and `docs/todo.md` for what is left.

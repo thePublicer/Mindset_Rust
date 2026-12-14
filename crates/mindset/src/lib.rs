@@ -12,6 +12,7 @@ pub mod iotrap;
 pub mod keyboard;
 pub mod machine;
 pub mod roms;
+pub mod sasi;
 pub mod timing;
 pub mod vdp;
 
