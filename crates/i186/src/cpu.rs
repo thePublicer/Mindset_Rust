@@ -1972,6 +1972,54 @@ mod tests {
         }
     }
 
+    /// RAM where every memory cycle takes `mw` wait states.
+    struct SlowMem {
+        ram: Ram,
+        mw: u32,
+    }
+    impl Bus for SlowMem {
+        fn mem_read(&mut self, a: u32, s: u8) -> u16 {
+            self.ram.mem_read(a, s)
+        }
+        fn mem_write(&mut self, a: u32, s: u8, d: u16) {
+            self.ram.mem_write(a, s, d)
+        }
+        fn io_read(&mut self, p: u16, s: u8) -> u16 {
+            self.ram.io_read(p, s)
+        }
+        fn io_write(&mut self, p: u16, s: u8, d: u16) {
+            self.ram.io_write(p, s, d)
+        }
+        fn mem_wait(&mut self, _a: u32) -> u32 {
+            self.mw
+        }
+    }
+
+    #[test]
+    fn interrupt_sequence_takes_memory_wait_states() {
+        // Non-cascade master mode (the Mindset BIOS's setting) runs no
+        // INTA bus cycles: the only bus cycles are the three pushes and
+        // the two vector-table reads, and each takes the board's waits.
+        let run = |mw: u32| {
+            let mut bus = SlowMem {
+                ram: Ram {
+                    mem: vec![0; 0x100000],
+                    io: vec![],
+                },
+                mw,
+            };
+            let mut chip = I186::new();
+            chip.cpu.sregs = [0, 0x0100, 0x2000, 0];
+            chip.cpu.regs[SP] = 0x100;
+            chip.cpu.flags |= IF;
+            chip.pcb.write(0x1D, WORD, 0x0002); // INT1 unmasked, edge
+            chip.pcb.set_int(1, true);
+            chip.step(&mut bus)
+        };
+        assert_eq!(run(0), IRQ_CLOCKS);
+        assert_eq!(run(2), IRQ_CLOCKS + 5 * 2);
+    }
+
     #[test]
     fn prefetch_cycles_take_wait_states() {
         // 32 x mov ax,imm16: the BIU delivers 2 bytes per bus cycle, so

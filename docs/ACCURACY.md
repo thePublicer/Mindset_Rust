@@ -204,8 +204,11 @@ So memory runs without wait states, while every I/O access to the board's periph
 extra clocks (8000h-81FFh) or 1 (8200h-837Fh). As on the chip, UCS works from reset (FFC00h-FFFFFh,
 3 wait states) and LCS, MCS and PCS only once their registers are written (MCS and PCS also need
 MPCS). Cartridges (80000h-9FFFFh, C0000h-DFFFFh) have no chip select; their wait state is board
-hardware on READY (see "Cartridge wait states"). Not modelled: wait states in interrupt acknowledge
-cycles. Effect: the DOS boot 14,045,250 -> 14,050,653 instructions (more
+hardware on READY (see "Cartridge wait states"). Interrupt acknowledge cycles have no waits to
+model: the BIOS sets INT0 to 0013h and INT1 to 0005h/000Dh (cascade bit 5 clear), and in that
+non-cascade master mode the 80186 takes the vector type from its own controller and runs no INTA
+bus cycles. The sequence's real bus cycles (three pushes and two vector-table reads) are ordinary
+memory cycles and take the chip-select and board waits like any other. Effect: the DOS boot 14,045,250 -> 14,050,653 instructions (more
 polling time), SAMPLE2 +0.02%, SATURN +0.10%; Vyper's tempo against the real-hardware recording
 stays at 1.00x (0.9975x, within the 0.25% step) and the match improves (correlation 0.68 ->
 0.75).
