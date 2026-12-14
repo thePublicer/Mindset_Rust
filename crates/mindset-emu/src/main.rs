@@ -50,6 +50,14 @@ Machine:
                         <=12 MB 306x4x17, <=30 MB 612x4x17, else 841x8x17).
                         Written back on exit if changed
   --hd-readonly         Mount the hard disk write-protected
+  --hd-type <0-7>       Drive type on the SASI module's DIP switches (default from the
+                        size: 0, 2 or 3). The BIOSes read them differently:
+                          type  HD BIOS cart (M1001)  Mindset II BIOS
+                          0     306x4x17              306x4x17
+                          1     306x4x17              (no hard disk)
+                          2     612x4x17              306x8x17
+                          3     841x8x17              306x12x17
+                        so a disk formatted under one may not boot on the other
   --rs232 <link>        Fit the Slot 1 RS-232 module (INS8250 UART) with: none
                         (nothing plugged in), loopback (TXD->RXD, RTS->CTS,
                         DTR->DSR plug) or tcp:<port> (server on 127.0.0.1)
@@ -100,6 +108,7 @@ struct Args {
     save_disks: bool,
     hd: Option<PathBuf>,
     hd_readonly: bool,
+    hd_type: Option<u8>,
     rs232: Option<String>,
     rtc: Option<String>,
     rs232_baud: u32,
@@ -131,6 +140,7 @@ fn parse_args() -> Result<Args, String> {
         save_disks: false,
         hd: None,
         hd_readonly: false,
+        hd_type: None,
         rs232: None,
         rtc: None,
         rs232_baud: 9600,
@@ -173,6 +183,15 @@ fn parse_args() -> Result<Args, String> {
             "--save-disks" => a.save_disks = true,
             "--hd" => a.hd = Some(val("--hd")?.into()),
             "--hd-readonly" => a.hd_readonly = true,
+            "--hd-type" => {
+                a.hd_type = Some(
+                    val("--hd-type")?
+                        .parse()
+                        .ok()
+                        .filter(|&t: &u8| t <= 7)
+                        .ok_or("--hd-type: expected 0-7")?,
+                )
+            }
             "--rtc" => a.rtc = Some(val("--rtc")?),
             "--rs232" => a.rs232 = Some(val("--rs232")?),
             "--rs232-baud" => {
@@ -374,7 +393,8 @@ fn run() -> Result<(), String> {
         if d.len() < 512 {
             return Err(format!("{}: too small for a hard disk image", p.display()));
         }
-        let hd = mindset::sasi::HardDisk::new(d, args.hd_readonly);
+        let mut hd = mindset::sasi::HardDisk::new(d, args.hd_readonly);
+        hd.drive_type = args.hd_type;
         eprintln!(
             "C: {} (SASI {}{})",
             p.display(),

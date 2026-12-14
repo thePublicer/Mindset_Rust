@@ -61,6 +61,17 @@ the FPGA core's reconstruction, not a measured response.
 8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
    driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
 
+## SASI drive types
+
+The drive type is the module's DIP switches (`~dip & 0x70`), and each BIOS has its own table:
+the Hard Disk BIOS cart reads types 0-3 as 306x4, 306x4, 612x4 and 841x8 (x17 sectors), the
+Mindset II BIOS v2.10 as 306x4, (module skipped), 306x8 and 306x12. Like the FPGA core, the
+default type comes from the image size (0, 2 or 3, sized for the cart); `--hd-type` overrides
+it. `test_c_boot.hdv` (formatted 612x4 under the cart) boots on the M1001 with the default and
+on the Mindset II with `--hd-type 0`; with type 2 the Mindset II translates CHS with 8 heads,
+loads DOS from the wrong sectors (LBA 142 instead of 74) and hangs. On a cold boot the
+Mindset II also waits up to 20 s for a second drive (unit 1) before its "Press any key" prompt.
+
 ## Vyper audio comparison
 
 Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper-good-2.wav`

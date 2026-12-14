@@ -66,7 +66,13 @@ has it built in):
   --cart1-lo Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin --cart1-hi Mindset-HardDisk-Cart-HI-U1-27C64-0375.bin
 ```
 
-The image is written back on exit if it changed (`--hd-readonly` to prevent that). A blank
+The image is written back on exit if it changed (`--hd-readonly` to prevent that).
+
+The drive type comes from DIP switches on the SASI module, and the two BIOSes read the
+same switches as different geometries (`--hd-type 0-7` sets them; `mindset --help` has the
+table). A 20 MB image formatted under the Hard Disk BIOS cart (type 2 = 612x4x17) does not
+boot on the Mindset II, which reads type 2 as 306x8x17; `--hd-type 0` (306x4x17 on both)
+boots it there, with only the first 10 MB reachable. A blank
 20 MB disk: `truncate -s 21307392 c.hdv`.
 
 RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),

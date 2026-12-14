@@ -35,7 +35,22 @@ pub struct HardDisk {
     pub data: Vec<u8>,
     pub readonly: bool,
     pub dirty: bool,
+    /// Drive type set on the module's DIP switches (0-7); `None` picks it
+    /// from the image size like the FPGA core.
+    pub drive_type: Option<u8>,
 }
+
+/// Geometry (cylinders, heads, sectors/track) that each BIOS reads from
+/// a DIP drive type, from the tables in the ROMs: Hard Disk BIOS cart
+/// (0x2D0 in the interleaved cart ROM) and Mindset II BIOS v2.10 (INT 41h
+/// table at F000:7F01). Both index the table by `~dip & 0x70` and only
+/// define types 0-3; translation uses the table's heads and sectors.
+/// The Mindset II's slot scan also skips a module set to type 1 (F000:7CFA),
+/// so it sees no hard disk there.
+pub const CART_GEOMETRY: [(u16, u8, u8); 4] =
+    [(306, 4, 17), (306, 4, 17), (612, 4, 17), (841, 8, 17)];
+pub const MINDSET2_GEOMETRY: [(u16, u8, u8); 4] =
+    [(306, 4, 17), (306, 4, 17), (306, 8, 17), (306, 12, 17)];
 
 impl HardDisk {
     pub fn new(data: Vec<u8>, readonly: bool) -> Self {
@@ -43,6 +58,7 @@ impl HardDisk {
             data,
             readonly,
             dirty: false,
+            drive_type: None,
         }
     }
 
@@ -51,22 +67,40 @@ impl HardDisk {
         ((self.data.len() / SECTOR) as u64).min(0x1F_FFFF) as u32
     }
 
-    /// Drive-type DIP switches, chosen from the image size:
-    /// type 0 (10 MB ST-412), type 2 (20 MB HH-725) or type 3 (57 MB).
-    pub fn dip(&self) -> u8 {
-        match self.data.len() {
-            0..=12_582_912 => 0x7F,
-            12_582_913..=31_457_280 => 0x5F,
-            _ => 0x4F,
-        }
+    /// Drive type: the one set with [`HardDisk::drive_type`], else chosen
+    /// from the image size like the FPGA core: type 0 (10 MB ST-412),
+    /// type 2 (20 MB HH-725) or type 3 (57 MB), as the cart reads them.
+    pub fn drive_type(&self) -> u8 {
+        self.drive_type.unwrap_or(match self.data.len() {
+            0..=12_582_912 => 0,
+            12_582_913..=31_457_280 => 2,
+            _ => 3,
+        }) & 7
     }
 
-    pub fn type_name(&self) -> &'static str {
-        match self.dip() {
-            0x7F => "type 0, 306x4x17 (10 MB)",
-            0x5F => "type 2, 612x4x17 (20 MB)",
-            _ => "type 3, 841x8x17 (57 MB)",
-        }
+    /// Drive-type DIP switches as read at register 2: the type inverted
+    /// in bits 6-4, bits 3-0 high (type 0 = 0x7F, 2 = 0x5F, 3 = 0x4F).
+    pub fn dip(&self) -> u8 {
+        (!self.drive_type() & 7) << 4 | 0x0F
+    }
+
+    /// The type and the geometry each BIOS derives from it.
+    pub fn type_name(&self) -> String {
+        let t = self.drive_type() as usize;
+        let g = |tab: &[(u16, u8, u8); 4]| {
+            tab.get(t)
+                .map_or("undefined".to_string(), |(c, h, s)| format!("{c}x{h}x{s}"))
+        };
+        let m2 = if t == 1 {
+            "ignores the drive".to_string()
+        } else {
+            g(&MINDSET2_GEOMETRY)
+        };
+        format!(
+            "type {t}: HD BIOS cart {}, Mindset II BIOS {}",
+            g(&CART_GEOMETRY),
+            m2
+        )
     }
 }
 
@@ -525,5 +559,20 @@ mod tests {
         assert_eq!(finish(&mut s), 0x02);
         cmd(&mut s, [0x00, 0x20, 0, 0, 0, 0]); // LUN 1
         assert_eq!(finish(&mut s), 0x02);
+    }
+
+    #[test]
+    fn drive_type_dip_switches() {
+        let mut hd = HardDisk::new(vec![0; 21_307_392], false);
+        assert_eq!((hd.drive_type(), hd.dip()), (2, 0x5F));
+        for (t, dip) in [(0, 0x7F), (1, 0x6F), (3, 0x4F), (7, 0x0F)] {
+            hd.drive_type = Some(t);
+            assert_eq!(hd.dip(), dip);
+        }
+        hd.drive_type = Some(2);
+        assert_eq!(
+            hd.type_name(),
+            "type 2: HD BIOS cart 612x4x17, Mindset II BIOS 306x8x17"
+        );
     }
 }
