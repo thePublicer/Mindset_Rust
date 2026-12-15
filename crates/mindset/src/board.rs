@@ -398,7 +398,7 @@ impl Board {
             return 0;
         }
         let dx = self.vdp.screen_dx() as u64;
-        let dy = self.vdp.screen_dy() as u64;
+        let dy = self.vdp.active_top() as u64;
         let mut ls = self.next_line - TU_LINE;
         let mut v = self.vdp.vcnt as u64;
         let mut overlap = 0;

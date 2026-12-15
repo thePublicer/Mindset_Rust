@@ -142,8 +142,10 @@ usual DAC beep.
    NV-RAMDISK driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
    ROM carts use the full 128 KB slots (see "Video Titler and 128 KB cartridges").
 9. Genlock's sync side is not modelled: the external picture is fed in already aligned to the
-   Mindset's raster, and the interlaced-sync and fixed-phase bits are stored but change nothing
-   (see "Genlock").
+   Mindset's raster, and the fixed-phase bit is stored but changes nothing (see "Genlock").
+10. Interlace follows the guide and the BIOS (see "Interlaced display"), but the field bit and
+   the exact sync lengths are not documented: register 5 reads bit 7 set always, as in the RTL,
+   and every frame is 525 lines.
 
 ## GCP global modes
 
@@ -570,7 +572,7 @@ program):
 | AL bit | Function (guide) | Hardware |
 |---|---|---|
 | 0 | genlock | VDP register 5 bit 9 (0x0200) |
-| 2 | interlaced sync | display control (0x8322) bit 7 |
+| 2 | interlaced sync | display control (0x8322) bit 7 (see "Interlaced display") |
 | 3 | fixed phase | VDP register 5 bit 8 (0x0100) |
 
 With genlock on, every palette colour whose key bit (bit 9 of the palette word, "key onto
@@ -586,3 +588,39 @@ to the external sync, so with nothing plugged in the picture would lose sync ins
 The Video Titler turns genlock on for its title screen and keys its text, so "MINDSET VIDEO
 TITLER" appears over the external picture. Its editor screen is opaque, with or without a
 preview monitor.
+
+## Interlaced display
+
+The FPGA core, like MAME, draws a progressive 752x480 raster at twice the NTSC line rate: each of
+the Mindset's 262.5 scan lines per field is two raster lines, 200-line data is line-doubled, and the
+400-line modes show all 400 rows every frame. Neither decodes interlace. The real machine drives a
+15.7 kHz TV or monitor: 200-line modes put each row on one scan line per field, and interlaced
+sync alternates even and odd fields, the odd one half a scan line lower.
+
+What turns interlace on (traced through the BIOS):
+
+- SET DISPLAY SYNC FEATURES (INT EEh AH=06h) AL bit 2 sets display control bit 7: interlaced
+  sync for 200-line data, "an even/odd scan line pair to display each row".
+- SET SCREEN MODE 5 and 6 (320x400 4 colours, 640x400 2 colours, "interlaced" in the guide's
+  mode table) set only the interleave bit (display control bit 11, high byte 0x8B / 0x8A), never
+  bit 7, so a 400-line mode must interlace by itself.
+- The Video Titler runs in 320x200 16 colours with bit 7 set (display control 0x91D0).
+
+Modelled, with half a scan line = one raster line:
+
+- The VDP keeps a field flag that toggles every frame while interlaced (bit 7, or a native
+  400-line mode) and stays even otherwise.
+- A field draws only its own lines: raster line dy + 2k + field shows scan line k, that is
+  row k of 200-line data or row 2k + field of 400-line data. The other field's lines stay as
+  they were (a weave, like the phosphor's persistence), so a still picture is the same as
+  before, pixel for pixel (checked with mode 6 text, the AH=06h bit in a 200-line mode and the
+  Titler), while anything that moves shows interlace combing, refreshed at 30 Hz per line.
+- The scanline interrupt (INT2) is one raster line later on odd fields, as the guide says: line
+  199 "is effectively the 398th (on even line passes) or 399th (on odd line passes) line
+  displayed". The display read processor's fetch windows move with it.
+
+Not modelled: VDP register 5 bit 7 (the RTL's "field / palette-ready" bit) reads 1 always, as in
+the RTL; the BIOS's VBlank handler reads the register and discards the value, so whether it
+shows the field is unknown. Frames stay 525 raster lines (262.5 scan lines) whether interlaced
+or not. Effect: the DOS boot is unchanged (DOS never interlaces); mode 6 and the Titler run a few
+instructions apart because odd-field interrupts and fetch windows move.

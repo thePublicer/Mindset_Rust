@@ -38,6 +38,10 @@ pub struct Vdp {
     /// `None` = no source connected: those colours show black.
     pub ext_video: Option<Vec<u32>>,
     pub frames: u64,
+    /// Interlaced field of the current frame: false = even (the first),
+    /// true = odd, drawn half a scan line (one line of this doubled
+    /// raster) lower. Always even when not interlaced.
+    pub field: bool,
 }
 
 impl Default for Vdp {
@@ -61,6 +65,7 @@ impl Vdp {
             frame: vec![0; H_VIS * V_VIS],
             ext_video: None,
             frames: 0,
+            field: false,
         }
     }
 
@@ -94,6 +99,18 @@ impl Vdp {
     }
     fn wreg(&self) -> u16 {
         self.dispctrl & 7
+    }
+
+    /// Interlaced sync: display control bit 7 (BIOS INT EEh AH=06h AL
+    /// bit 2, 200-line data shown on both fields) or a 400-line
+    /// (interleaved) graphics mode, which the BIOS sets without bit 7.
+    pub fn interlaced(&self) -> bool {
+        self.dispctrl & (1 << 7) != 0 || (self.interleave() && !self.ibm_mode())
+    }
+
+    /// First raster line of the active area in this field.
+    pub fn active_top(&self) -> u16 {
+        self.screen_dy() + self.field as u16
     }
 
     /// Genlock (`wreg=5` bit 9, BIOS INT EEh AH=06h AL bit 0): colours
@@ -147,13 +164,15 @@ impl Vdp {
         a & 0x7FFF
     }
 
-    /// Raster line on which INT2 fires.
+    /// Raster line on which INT2 fires. In interlaced modes the guide's
+    /// line 199 is "the 398th (on even line passes) or 399th (on odd line
+    /// passes) line displayed".
     pub fn int_scanline(&self) -> u16 {
         let inty = 199i16 - self.intpos_y as i16;
         if (0..=199).contains(&inty) {
-            self.screen_dy() + (inty as u16) * 2
+            self.active_top() + (inty as u16) * 2
         } else {
-            self.screen_dy() + 398
+            self.active_top() + 398
         }
     }
 
@@ -254,6 +273,7 @@ impl Vdp {
         if self.vcnt as u64 == V_TOTAL {
             self.vcnt = 0;
             self.frames += 1;
+            self.field = self.interlaced() && !self.field;
             return true;
         }
         false
@@ -301,6 +321,13 @@ impl Vdp {
     fn render_line(&mut self, v: usize, vram: &[u8], vram_128k: bool) {
         let dx = self.screen_dx() as usize;
         let dy = self.screen_dy() as usize;
+        // Interlaced: a field draws every other line (its scan lines fall
+        // between the other field's), and the other field's lines stay on
+        // screen, as on the CRT's phosphor. Line dy + 2k + field shows
+        // real line k: row k of 200-line data or row 2k + field of 400.
+        if self.interlaced() && (v + dy) & 1 != self.field as usize {
+            return;
+        }
         let row = v * H_VIS;
         let active_row = v >= dy && v < dy + 400;
         let ay = if active_row { v - dy } else { 0 };
@@ -425,6 +452,58 @@ mod tests {
         v.io_write(true, 3, 0x0004);
         v.io_write(false, 3, 0x0702); // red, key set: opaque
         assert_eq!(line(&mut v), 0xFF0000);
+    }
+
+    fn run_frame(v: &mut Vdp, vram: &[u8]) {
+        for _ in 0..V_TOTAL {
+            v.end_line(vram, false);
+        }
+    }
+
+    fn set_colour0(v: &mut Vdp, rgb9: u16) {
+        v.io_write(true, 3, 0x0001); // wreg = 1
+        v.io_write(false, 3, 0x0000); // borderidx = 0
+        v.io_write(true, 3, 0x0004); // wreg = 4
+        v.io_write(false, 3, (rgb9 & 0xFF) << 8 | rgb9 >> 8);
+    }
+
+    #[test]
+    fn interlaced_fields_weave() {
+        let mut v = Vdp::new();
+        let vram = vec![0u8; 0x20000];
+        set_colour0(&mut v, 0x007); // red
+        run_frame(&mut v, &vram);
+        assert!(!v.field, "not interlaced: always the even field");
+        v.io_write(true, 3, 0x0080); // interlaced sync (wreg 0)
+        set_colour0(&mut v, 0x007);
+        v.io_write(true, 3, 0x0084);
+        run_frame(&mut v, &vram); // even field, red
+        assert!(v.field);
+        set_colour0(&mut v, 0x038); // green
+        v.io_write(true, 3, 0x0084);
+        let dy = v.screen_dy() as usize;
+        let even = (dy + 10) * H_VIS;
+        let odd = (dy + 11) * H_VIS;
+        assert_eq!(v.frame[odd], 0xFF0000);
+        run_frame(&mut v, &vram); // odd field, green: only its lines change
+        assert!(!v.field);
+        assert_eq!(v.frame[even], 0xFF0000);
+        assert_eq!(v.frame[odd], 0x00FF00);
+    }
+
+    #[test]
+    fn interlaced_int_line_moves_down_on_odd_fields() {
+        let mut v = Vdp::new();
+        let vram = vec![0u8; 0x20000];
+        // 640x400 two-colour (interleave bit 11, ppb order 1), as mode 6.
+        v.io_write(true, 3, 0x8A00);
+        assert!(v.interlaced());
+        let even = v.int_scanline();
+        run_frame(&mut v, &vram);
+        assert!(v.field);
+        assert_eq!(v.int_scanline(), even + 1);
+        run_frame(&mut v, &vram);
+        assert_eq!(v.int_scanline(), even);
     }
 
     #[test]

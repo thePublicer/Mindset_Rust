@@ -13,7 +13,7 @@ follows MAME's `mindset.cpp`.
 | 80186 PCB | Working | Interrupt controller (edge/level, SFNM), 3 timers @ CLKOUT/4, 2 DMA channels, RELREG |
 | Memory map | Working | 256/512 KB RAM, 32/128 KB VRAM, 32/64 KB BIOS |
 | Cartridges | Working | ROM up to the full 128 KB slot (flat or split LO/HI EPROMs, one per bank), pure and 4 KB hybrid NVRAM with save files; Hard Disk BIOS v1.02 cart installs; Video Titler v1.06 runs from Cart 2; DOS NV-RAMDISK on Cart 2 formats and keeps files |
-| VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster, genlock overlay (`--genlock`: unkeyed colours show a PNG or an RGB24 video stream) |
+| VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster, interlaced fields (400-line modes and the interlaced-sync bit: odd/even fields woven, odd-field interrupt one line lower), genlock overlay (`--genlock`: unkeyed colours show a PNG or an RGB24 video stream) |
 | GCP blitter | Working | Pattern fill, fast copy, bit-shifted ROP blit, masks, transparency |
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, 300 RPM rotation (sector latency, index-to-index search and format), SPECIFY step rate, head load/unload and settle, 500 ms motor spin-up, overrun errors (IMD disks writable in memory), Vyper/Chess/GW-BASIC layouts |
