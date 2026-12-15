@@ -11,6 +11,12 @@
 //!
 //! Like the FPGA's BRAMs, a ROM shorter than the window is zero-padded, not
 //! mirrored.
+//!
+//! The slots decode 128 KB each (Developer's Guide memory map; the board's
+//! cart ready generator covers 80000h-9FFFFh and C0000h-DFFFFh), so a ROM
+//! too big for the window grows it to 64 KB and carries on in the upper
+//! 64 KB (`upper`), where a hybrid cart has its NVRAM: the 128 KB Video
+//! Titler cart runs from slot 2 this way. The FPGA core decodes 64 / 32 KB.
 
 pub const HYBRID_NV_SIZE: usize = 4096;
 
@@ -20,6 +26,8 @@ pub struct Cart {
     pub data: Vec<u8>,
     /// 4 KB hybrid NVRAM.
     pub nv: Vec<u8>,
+    /// ROM beyond the first 64 KB, in the slot's upper 64 KB.
+    pub upper: Option<Vec<u8>>,
     pub rom_loaded: bool,
     pub nvram_en: bool,
     /// Set when the CPU writes NVRAM (for saving on exit).
@@ -31,6 +39,7 @@ impl Cart {
         Cart {
             data: vec![0; size],
             nv: vec![0; HYBRID_NV_SIZE],
+            upper: None,
             rom_loaded: false,
             nvram_en: false,
             dirty: false,
@@ -41,17 +50,27 @@ impl Cart {
         self.data.len()
     }
 
-    /// Load a flat ROM image (zero-padded to the window).
+    /// Load a flat ROM image (zero-padded to the window). Both slots decode
+    /// 128 KB (Developer's Guide memory map), so a ROM too big for the
+    /// window grows it to 64 KB and carries on in the slot's upper 64 KB.
     pub fn load_rom(&mut self, rom: &[u8]) -> Result<(), String> {
-        if rom.len() > self.size() {
+        if rom.len() > 0x20000 {
             return Err(format!(
-                "cartridge ROM is {} bytes; the slot holds {} KB",
-                rom.len(),
-                self.size() / 1024
+                "cartridge ROM is {} bytes; a slot holds 128 KB",
+                rom.len()
             ));
         }
+        let (low, high) = rom.split_at(rom.len().min(0x10000));
+        if low.len() > self.size() {
+            self.data.resize(0x10000, 0);
+        }
         self.data.fill(0);
-        self.data[..rom.len()].copy_from_slice(rom);
+        self.data[..low.len()].copy_from_slice(low);
+        self.upper = (!high.is_empty()).then(|| {
+            let mut u = vec![0; 0x10000];
+            u[..high.len()].copy_from_slice(high);
+            u
+        });
         self.rom_loaded = true;
         Ok(())
     }
@@ -86,7 +105,7 @@ impl Cart {
 
     pub fn write(&mut self, a: u32, hybrid: bool, lo: bool, hi: bool, d: u16) {
         let writable = if hybrid {
-            self.rom_loaded && self.nvram_en
+            self.rom_loaded && self.nvram_en && self.upper.is_none()
         } else {
             !self.rom_loaded && self.nvram_en
         };
@@ -109,6 +128,9 @@ impl Cart {
     }
 
     fn locate(&self, a: u32, hybrid: bool) -> Option<(&[u8], usize)> {
+        if let (true, Some(u)) = (hybrid, &self.upper) {
+            return Some((&u[..], (a as usize) & 0xFFFE));
+        }
         if hybrid {
             (self.rom_loaded && self.nvram_en)
                 .then(|| (&self.nv[..], (a as usize) & (HYBRID_NV_SIZE - 2)))
@@ -138,6 +160,28 @@ mod tests {
         assert_eq!(c.read(0x8000, false), Some(0xAA55)); // 32 KB mirror in 64 KB
         assert_eq!(c.read(0, true), None);
         assert!(!c.dirty);
+    }
+
+    #[test]
+    fn rom_over_64k_fills_the_upper_half() {
+        let mut c = Cart::new(0x10000);
+        let mut rom = vec![0u8; 0x18000];
+        rom[0] = 0x11;
+        rom[0x10000] = 0x22;
+        c.load_rom(&rom).unwrap();
+        assert_eq!(c.read(0, false), Some(0x11));
+        assert_eq!(c.read(0, true), Some(0x22));
+        assert_eq!(c.read(0xFFFE, true), Some(0)); // zero-padded
+        c.nvram_en = true;
+        c.write(0, true, true, true, 0x1234); // ROM, not NVRAM
+        assert_eq!(c.read(0, true), Some(0x22));
+        assert!(Cart::new(0x10000).load_rom(&vec![0; 0x20002]).is_err());
+        // Slot 2's 32 KB window grows to 64 KB for a bigger ROM.
+        let mut c2 = Cart::new(0x8000);
+        rom[0x8000] = 0x33;
+        c2.load_rom(&rom).unwrap();
+        assert_eq!(c2.read(0x8000, false), Some(0x33));
+        assert_eq!(c2.read(0, true), Some(0x22));
     }
 
     #[test]

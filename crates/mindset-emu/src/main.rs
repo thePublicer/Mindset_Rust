@@ -38,13 +38,15 @@ Machine:
                         (default: host in a window, 1985-01-01T00:00:00 headless,
                         so headless runs are deterministic)
   --nvram <file>        Battery-backed System MCU NVRAM (32 bytes; created on exit)
-  --cart1 <file>        Left cartridge ROM (0x80000, up to 64 KB)
+  --cart1 <file>        Left cartridge ROM (0x80000, up to 128 KB)
   --cart1-lo <file>     ... or split even (LO) / odd (HI) EPROMs, e.g. the
-  --cart1-hi <file>         Hard Disk BIOS cart (Mindset-HardDisk-Cart-LO/HI)
+  --cart1-hi <file>         Hard Disk BIOS cart (Mindset-HardDisk-Cart-LO/HI);
+                          a comma list is one EPROM per 64 KB bank
   --cart1-nvram         Battery-backed RAM in Cart 1: 64 KB pure NVRAM if no ROM,
                         else 4 KB hybrid NVRAM at 0x90000
   --cart1-nvram-file <f> Load/save Cart 1 NVRAM (implies --cart1-nvram)
-  --cart2 <file>        Right cartridge ROM (0xC0000, up to 32 KB)
+  --cart2 <file>        Right cartridge ROM (0xC0000, up to 128 KB; the Video
+                          Titler: --cart2-lo rom2,rom1 --cart2-hi rom4,rom3)
   --cart2-lo/-hi <file> Split EPROMs for Cart 2
   --cart2-nvram         32 KB pure NVRAM, or 4 KB hybrid at 0xD0000
   --cart2-nvram-file <f> Load/save Cart 2 NVRAM (implies --cart2-nvram)
@@ -442,7 +444,17 @@ fn run() -> Result<(), String> {
         let cart = &mut m.board.carts[i];
         let rom = match (&ca.rom, &ca.lo, &ca.hi) {
             (Some(p), None, None) => Some(read(p)?),
-            (None, Some(lo), Some(hi)) => Some(mindset::cart::interleave(&read(lo)?, &read(hi)?)),
+            (None, Some(lo), Some(hi)) => {
+                // A comma-separated list is one chip per 64 KB bank.
+                let chips = |p: &PathBuf| -> Result<Vec<u8>, String> {
+                    let mut v = Vec::new();
+                    for part in p.to_string_lossy().split(',') {
+                        v.extend(read(&PathBuf::from(part))?);
+                    }
+                    Ok(v)
+                };
+                Some(mindset::cart::interleave(&chips(lo)?, &chips(hi)?))
+            }
             (None, None, None) => None,
             _ => {
                 return Err(format!(

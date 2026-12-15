@@ -12,7 +12,7 @@ follows MAME's `mindset.cpp`.
 | 80186 CPU | Working | Full 8086 + 80186 ISA, INT 6/7 traps, data-sheet clock counts + prefetch-queue model, odd-address word penalty, interruptible REP |
 | 80186 PCB | Working | Interrupt controller (edge/level, SFNM), 3 timers @ CLKOUT/4, 2 DMA channels, RELREG |
 | Memory map | Working | 256/512 KB RAM, 32/128 KB VRAM, 32/64 KB BIOS |
-| Cartridges | Working | ROM (flat or split LO/HI EPROMs), pure and 4 KB hybrid NVRAM with save files; Hard Disk BIOS v1.02 cart installs; DOS NV-RAMDISK on Cart 2 formats and keeps files |
+| Cartridges | Working | ROM up to the full 128 KB slot (flat or split LO/HI EPROMs, one per bank), pure and 4 KB hybrid NVRAM with save files; Hard Disk BIOS v1.02 cart installs; Video Titler v1.06 runs from Cart 2; DOS NV-RAMDISK on Cart 2 formats and keeps files |
 | VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster |
 | GCP blitter | Working | Pattern fill, fast copy, bit-shifted ROP blit, masks, transparency |
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
@@ -57,7 +57,8 @@ DOS's NV-RAMDISK (drive `C:`) lives in Cart 2 NVRAM, saved between runs:
 
 Run `A:NVWPFMT` once to format it. The Hard Disk BIOS cartridge loads from its two EPROMs:
 `--cart1-lo Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin --cart1-hi Mindset-HardDisk-Cart-HI-U1-27C64-0375.bin`
-(add `--cart1-nvram-file` for its 4 KB NVRAM).
+(add `--cart1-nvram-file` for its 4 KB NVRAM). The Video Titler cart (four 27256 EPROMs) goes in
+Cart 2: `--cart2-lo rom2_27256.bin,rom1_27256.bin --cart2-hi rom4_27256.bin,rom3_27256.bin`.
 
 Hard disk `C:` (Slot 2 SASI; the M1001 needs the Hard Disk BIOS cart, the Mindset II BIOS
 has it built in):

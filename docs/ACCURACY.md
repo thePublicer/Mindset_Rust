@@ -138,8 +138,9 @@ usual DAC beep.
 7. CPU speed is checked against one recording only: Vyper's loop-timed title music against
    `vyper-good-2.wav` (an analog capture, apparently of real hardware) is now within ~0.25%
    (see "Vyper audio" below). More reference recordings or cycle counts would pin it down.
-8. Cartridge slots follow the FPGA core: Cart 2 is a 32 KB window, while DOS's NV-RAMDISK
-   driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
+8. Cartridge NVRAM follows the FPGA core: pure NVRAM in Cart 2 is a 32 KB window, while DOS's
+   NV-RAMDISK driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
+   ROM carts use the full 128 KB slots (see "Video Titler and 128 KB cartridges").
 
 ## GCP global modes
 
