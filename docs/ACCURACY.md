@@ -72,6 +72,19 @@ offers 256 or 512 KB only. F12 is the keyboard's Reset key as in the core (it wa
 emulator reset before), so Alt+F12 does the BIOS soft reset the video shows; Alt must go
 down first, since the two keys landing in the same scan do nothing.
 
+## Beeper
+
+The board's beeper hangs on the System MCU's P2.5 (low = sounding); the FPGA core leaves it
+out. The BIOS drives it only with "Beeper On" in System Configuration (NVRAM byte 0x1D
+bit 6): on each beep it sends the System MCU command 01 with data C3 (P2.5 low) and, when
+the beep ends, E3. P2.5 is held steady for the whole beep, so the part is a self-oscillating
+buzzer, as the developer's guide's SET BEEPER (INT EEh AH=38h) says: it "sounds from the
+time SET BEEPER turns it on until the time SET BEEPER turns it off". Its pitch is not in
+the service manual or the guide; the emulator plays a 2400 Hz square wave (a typical
+active buzzer; `--beeper-hz` changes it, 0 silences it) at about -18 dBFS, mixed after the
+line-out filter. With the beeper on, DOS's BEL sounds the buzzer for ~140 ms alongside the
+usual DAC beep.
+
 ## Where this is more precise than the FPGA core
 
 - CPU instruction timing uses the 80186 data-sheet clock counts plus a bus interface unit

@@ -58,6 +58,24 @@ impl SoundOut {
         })
     }
 
+    /// A handle to the queue that can move to the emulation thread (the
+    /// stream itself stays where it was opened).
+    pub fn sink(&self) -> SoundSink {
+        SoundSink {
+            queue: self.queue.clone(),
+            rate: self.rate,
+        }
+    }
+}
+
+/// The sending side of [`SoundOut`]'s queue.
+#[derive(Clone)]
+pub struct SoundSink {
+    queue: Arc<Mutex<VecDeque<[f32; 2]>>>,
+    pub rate: u32,
+}
+
+impl SoundSink {
     pub fn push(&self, s: &[[i16; 2]]) {
         let mut q = self.queue.lock().unwrap();
         q.extend(

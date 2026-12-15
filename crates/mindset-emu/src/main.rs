@@ -79,6 +79,8 @@ Run mode:
   --joy <frame>:<keys>  Set the joystick from that frame on: any of U D L R 1 2
                         (empty = centred); headless, repeatable
   --mute                No host audio output
+  --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
+                        It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
 
 Debug:
@@ -131,6 +133,7 @@ struct Args {
     rs232: Option<String>,
     rtc: Option<String>,
     mouse_on_a: bool,
+    beeper_hz: u32,
     ram_kb: Option<u32>,
     no_ghosting: bool,
     rs232_baud: u32,
@@ -168,6 +171,7 @@ fn parse_args() -> Result<Args, String> {
         rs232: None,
         rtc: None,
         mouse_on_a: false,
+        beeper_hz: 2400,
         ram_kb: None,
         no_ghosting: false,
         rs232_baud: 9600,
@@ -292,6 +296,13 @@ fn parse_args() -> Result<Args, String> {
                 a.joy.push((f, bits));
             }
             "--mute" => a.mute = true,
+            "--beeper-hz" => {
+                a.beeper_hz = val("--beeper-hz")?
+                    .parse()
+                    .ok()
+                    .filter(|&h: &u32| h <= 20_000)
+                    .ok_or("--beeper-hz: expected 0-20000")?
+            }
             "--wav" => a.wav = Some(val("--wav")?.into()),
             "--trace" => a.trace = true,
             "--trace-from" => {
@@ -415,6 +426,7 @@ fn run() -> Result<(), String> {
     };
     m.board.rtc = Some(rtc);
     m.board.keys.mouse_on_a = args.mouse_on_a;
+    m.board.audio.beeper_hz = args.beeper_hz;
     m.board.keys.ghosting = !args.no_ghosting;
     if let Some(p) = &args.nvram {
         if let Ok(d) = std::fs::read(p) {

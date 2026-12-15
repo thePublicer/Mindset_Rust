@@ -284,6 +284,11 @@ impl Board {
                     };
                     let n = self.sys.step(&mut pins);
                     self.sys_t += n as u64 * sys_cyc;
+                    // P2.5 low sounds the on-board beeper.
+                    let beep = self.sys.p2 & 0x20 == 0;
+                    if beep != self.audio.beeper_on {
+                        self.audio.set_beeper(self.sys_t, beep);
+                    }
                     if !self.nv_restored && self.sys.pc == 0x100 {
                         self.restore_sys_nvram();
                     }

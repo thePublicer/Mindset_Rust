@@ -3,6 +3,8 @@
 //! `audio_probe <boot.rom> [secs]` prints Sound MCU / DAC state each second.
 //! `audio_probe <boot.rom> <secs> <dos.imd>` boots DOS, types `echo ^G` Return
 //! at the prompt (a BEL -> BIOS PC-speaker beep) and reports the tone.
+//! `BEEPER=1` boots with the System Configuration's Beeper on (NVRAM 0x1D
+//! bit 6), so the BEL also sounds the on-board beeper (System MCU P2.5).
 use mindset::keyboard::keys as K;
 use mindset::{Config, Machine, RomSet};
 
@@ -11,6 +13,22 @@ fn main() {
     let roms = RomSet::from_boot_rom(std::path::Path::new(&a[1])).unwrap();
     let secs: u64 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
     let mut m = Machine::new(&roms, &Config::default());
+    if std::env::var_os("BEEPER").is_some() {
+        let mut nv = [0u8; 32];
+        for (i, v) in [
+            (4, 12),
+            (5, 1),
+            (6, 1),
+            (7, 4),
+            (8, 84),
+            (0x1D, 0x74),
+            (0x1E, 0x6D),
+        ] {
+            nv[i] = v;
+        }
+        m.board.sys_nvram = Some(nv);
+        m.reset();
+    }
     m.board.audio.set_rate(48_000);
     if let Some(img) = a.get(3) {
         m.board.fdc.drives[0] = Some(mindset::fdc::Disk::load(std::path::Path::new(img)).unwrap());
@@ -53,9 +71,17 @@ fn main() {
     press(&mut m, &[K::CTRL, K::G]);
     press(&mut m, &[K::RETURN]);
     let mut all = Vec::new();
-    for _ in 0..90 {
+    let (mut beep_frames, mut beep_from) = (0, None);
+    for f in 0..90 {
         m.run_frame();
         all.extend(m.board.audio.take_samples());
+        if m.board.audio.beeper_on {
+            beep_frames += 1;
+            beep_from.get_or_insert(f);
+        }
+    }
+    if let Some(f) = beep_from {
+        println!("beeper on from frame {f} for ~{beep_frames} frames");
     }
     if let Ok(out) = std::env::var("RAW") {
         let d: Vec<u8> = all.iter().flat_map(|x| x[0].to_le_bytes()).collect();

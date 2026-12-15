@@ -104,7 +104,18 @@ pub struct Audio {
     sum: [i64; 2],
     n: i64,
     out: Vec<[i16; 2]>,
+    /// The on-board beeper (System MCU P2.5 low): a self-oscillating
+    /// buzzer, heard on its own rather than through the line-out filter.
+    pub beeper_on: bool,
+    /// Buzzer pitch (not documented; see ACCURACY.md "Beeper").
+    pub beeper_hz: u32,
+    beeper_ph: u32,
+    beeper_hi: bool,
 }
+
+/// Beeper level in the host samples (about -18 dBFS: the BIOS beeps the
+/// Sound MCU near full scale at the same time).
+const BEEPER_AMP: i64 = 4096;
 
 impl Default for Audio {
     fn default() -> Self {
@@ -125,12 +136,42 @@ impl Audio {
             sum: [0; 2],
             n: 0,
             out: Vec::new(),
+            beeper_on: false,
+            beeper_hz: 2400,
+            beeper_ph: 0,
+            beeper_hi: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.ob = Channel::new();
         self.st = Channel::new();
+        self.beeper_on = false;
+    }
+
+    /// Switch the beeper at time `t` (TU).
+    pub fn set_beeper(&mut self, t: u64, on: bool) {
+        if on != self.beeper_on {
+            self.run_until(t);
+            self.beeper_on = on;
+        }
+    }
+
+    /// The beeper's contribution to this filter-rate sample.
+    fn beeper(&mut self) -> i64 {
+        if !self.beeper_on || self.beeper_hz == 0 {
+            return 0;
+        }
+        self.beeper_ph += 2 * self.beeper_hz;
+        if self.beeper_ph >= FILTER_RATE {
+            self.beeper_ph -= FILTER_RATE;
+            self.beeper_hi = !self.beeper_hi;
+        }
+        if self.beeper_hi {
+            BEEPER_AMP
+        } else {
+            -BEEPER_AMP
+        }
     }
 
     /// Host sample rate (0 = don't produce samples).
@@ -183,13 +224,14 @@ impl Audio {
             if self.rate != 0 {
                 let l = self.ob.output();
                 let r = if self.stereo_en { self.st.output() } else { l };
-                self.sum[0] += l as i64;
-                self.sum[1] += r as i64;
+                let b = self.beeper();
+                self.sum[0] += l as i64 + b;
+                self.sum[1] += r as i64 + b;
                 self.n += 1;
                 self.frac += self.rate;
                 if self.frac >= FILTER_RATE {
                     self.frac -= FILTER_RATE;
-                    let avg = |v: i64| (v / self.n) as i16;
+                    let avg = |v: i64| (v / self.n).clamp(-32768, 32767) as i16;
                     self.out.push([avg(self.sum[0]), avg(self.sum[1])]);
                     self.sum = [0; 2];
                     self.n = 0;
@@ -240,6 +282,31 @@ mod tests {
             .map(|x| (x[0] as i32).abs())
             .max()
             .unwrap()
+    }
+
+    #[test]
+    fn beeper_square_wave_while_on() {
+        let mut a = Audio::new();
+        a.set_rate(48_000);
+        a.set_beeper(TU_PER_SEC / 10, true);
+        a.set_beeper(TU_PER_SEC / 10 * 3, false);
+        a.run_until(TU_PER_SEC / 10 * 4);
+        let s: Vec<i32> = a.take_samples().iter().map(|x| x[0] as i32).collect();
+        let (off1, on, off2) = (&s[..4700], &s[5000..14000], &s[14600..]);
+        assert!(off1.iter().chain(off2).all(|v| v.abs() < 50));
+        assert!(on.iter().any(|&v| v > 3000) && on.iter().any(|&v| v < -3000));
+        let ups = (1..on.len())
+            .filter(|&i| on[i - 1] < 0 && on[i] >= 0)
+            .count();
+        let hz = ups as f64 * 48_000.0 / on.len() as f64;
+        assert!((hz - 2400.0).abs() < 30.0, "{hz} Hz");
+        // 0 Hz: silent.
+        let mut a = Audio::new();
+        a.set_rate(48_000);
+        a.beeper_hz = 0;
+        a.set_beeper(0, true);
+        a.run_until(TU_PER_SEC / 10);
+        assert!(a.take_samples().iter().all(|x| x[0].abs() < 50));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Real-time window (minifb): video, keyboard, frame pacing.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mindset::keyboard::{keys as K, Key};
@@ -235,6 +237,42 @@ impl HostMouse {
     }
 }
 
+/// Keep macOS from throttling the emulator while its window is in the
+/// background or hidden: App Nap and timer coalescing slow its timers, and a
+/// background app's thread can be scheduled at lower priority, which showed
+/// up as emulated frames taking 16-28 ms instead of ~2 and as sound dropouts.
+#[cfg(target_os = "macos")]
+fn keep_responsive() {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    // NSActivityUserInitiated | NSActivityLatencyCritical
+    const OPTIONS: u64 = 0x00FF_FFFF | 0xFF_0000_0000;
+    let (Some(pi_cls), Some(str_cls)) =
+        (AnyClass::get(c"NSProcessInfo"), AnyClass::get(c"NSString"))
+    else {
+        return;
+    };
+    // SAFETY: Foundation class methods with their documented signatures; the
+    // returned activity token is retained for the life of the process.
+    unsafe {
+        let pi: *mut AnyObject = msg_send![pi_cls, processInfo];
+        let reason: *mut AnyObject =
+            msg_send![str_cls, stringWithUTF8String: c"Real-time emulation".as_ptr()];
+        if pi.is_null() || reason.is_null() {
+            return;
+        }
+        let token: *mut AnyObject =
+            msg_send![pi, beginActivityWithOptions: OPTIONS, reason: reason];
+        if let Some(t) = Retained::retain(token) {
+            std::mem::forget(t);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keep_responsive() {}
+
 const TITLE: &str =
     "Mindset — Alt+F12: reset, Alt+F11: System Configuration, Ctrl+Shift+R: hard reset, click: capture mouse";
 const TITLE_CAPTURED: &str = "Mindset — mouse captured: Ctrl+Shift+G releases";
@@ -270,6 +308,7 @@ pub fn run(
     )
     .map_err(|e| e.to_string())?;
     let mut mouse = HostMouse::new(factor);
+    keep_responsive();
     #[cfg(not(feature = "gamepad"))]
     let _ = pad_log;
 
@@ -282,62 +321,127 @@ pub fn run(
         }
     };
 
+    // The machine runs on its own thread, paced by the sound card (or a
+    // steady clock), and this thread only handles input and the picture.
+    // AppKit can stall the main thread for tens of ms (minifb's Metal view
+    // blocks for each drawable while the window is hidden or covered; the
+    // gamepad poll runs the main run loop), which on one thread slowed the
+    // machine and starved the sound.
+    let shared = Mutex::new(m);
+    let frame_no = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    #[cfg(feature = "audio")]
+    let sink = sound.map(|s| s.sink());
+    #[cfg(not(feature = "audio"))]
+    let sink: Option<()> = None;
+    let mut shown = vec![0u32; H_VIS * V_VIS];
+    std::thread::scope(|sc| -> Result<(), String> {
+        let emu = sc.spawn(|| {
+            let r = emulate(&shared, &frame_no, &stop, frames, sink, wav);
+            done.store(true, Ordering::Release);
+            r
+        });
+        let mut held: Vec<HK> = Vec::new();
+        let mut last_shown = 0;
+        let mut first = true;
+        while win.is_open() && !done.load(Ordering::Acquire) {
+            let now_held = win.get_keys();
+            #[cfg(feature = "gamepad")]
+            let pad = pads.as_mut().map(|p| p.poll());
+            let ctrl_shift = |k: &[HK]| {
+                k.iter().any(|k| matches!(k, HK::LeftCtrl | HK::RightCtrl))
+                    && k.iter()
+                        .any(|k| matches!(k, HK::LeftShift | HK::RightShift))
+            };
+            let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
+            {
+                let mut g = shared.lock().unwrap();
+                let m: &mut Machine = &mut g;
+                for k in &held {
+                    if !now_held.contains(k) {
+                        if let Some(mk) = map_key(*k) {
+                            m.board.keys.set(mk, false);
+                        }
+                    }
+                }
+                for k in &now_held {
+                    if let Some(mk) = map_key(*k) {
+                        m.board.keys.set(mk, true);
+                    }
+                }
+                // Ctrl+Shift+R: hard reset (the keyboard's own Reset key is
+                // F12; Alt+Reset is the BIOS's soft reset).
+                if ctrl_shift(&now_held) && now_held.contains(&HK::R) && !held.contains(&HK::R) {
+                    m.reset();
+                }
+                if mouse_grab && first {
+                    mouse.grab(&mut win);
+                }
+                mouse.poll(&mut win, m, release);
+                #[cfg(feature = "gamepad")]
+                if let Some(j) = pad {
+                    if pad_log && j != m.board.keys.joystick {
+                        let n = frame_no.load(Ordering::Relaxed);
+                        eprintln!("frame {n}: joystick {j:06b} (B2 B1 R L D U)");
+                    }
+                    m.board.keys.joystick = j;
+                }
+                if let Some(b) = &mut bridge {
+                    b.pump(&mut m.board.rs232);
+                }
+                let n = frame_no.load(Ordering::Acquire);
+                if n != last_shown {
+                    shown.copy_from_slice(m.frame());
+                    last_shown = n;
+                }
+            }
+            held = now_held;
+            first = false;
+            win.update_with_buffer(&shown, H_VIS, V_VIS)
+                .map_err(|e| e.to_string())?;
+            // minifb limits updates to one per 4 ms; a little more keeps
+            // this thread from spinning between emulated frames.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Release);
+        emu.join().unwrap()
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "audio")]
+type Sink = Option<crate::sound::SoundSink>;
+#[cfg(not(feature = "audio"))]
+type Sink = Option<()>;
+
+/// The emulation thread: run frames until `stop` or the frame limit.
+fn emulate(
+    shared: &Mutex<&mut Machine>,
+    frame_no: &AtomicU64,
+    stop: &AtomicBool,
+    frames: Option<u64>,
+    sink: Sink,
+    wav: &mut Option<crate::wav::WavWriter>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "audio"))]
+    let _ = &sink;
     let frame_time = Duration::from_nanos(TU_FRAME * 1_000_000_000 / TU_PER_SEC);
     let mut next = Instant::now();
     #[cfg(feature = "audio")]
     let mut audio_level: Option<f64> = None;
-    let mut held: Vec<HK> = Vec::new();
     let mut n = 0u64;
-    while win.is_open() && frames.is_none_or(|f| n < f) {
-        let now_held = win.get_keys();
-        for k in &held {
-            if !now_held.contains(k) {
-                if let Some(mk) = map_key(*k) {
-                    m.board.keys.set(mk, false);
-                }
-            }
-        }
-        for k in &now_held {
-            if let Some(mk) = map_key(*k) {
-                m.board.keys.set(mk, true);
-            }
-        }
-        let ctrl_shift = |k: &[HK]| {
-            k.iter().any(|k| matches!(k, HK::LeftCtrl | HK::RightCtrl))
-                && k.iter()
-                    .any(|k| matches!(k, HK::LeftShift | HK::RightShift))
+    while !stop.load(Ordering::Acquire) && frames.is_none_or(|f| n < f) {
+        let samples = {
+            let mut m = shared.lock().unwrap();
+            m.run_frame();
+            m.board.audio.take_samples()
         };
-        let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
-        // Ctrl+Shift+R: hard reset (the keyboard's own Reset key is F12;
-        // Alt+Reset is the BIOS's soft reset).
-        if ctrl_shift(&now_held) && now_held.contains(&HK::R) && !held.contains(&HK::R) {
-            m.reset();
-        }
-        held = now_held;
-        if mouse_grab && n == 0 {
-            mouse.grab(&mut win);
-        }
-        mouse.poll(&mut win, m, release);
-        #[cfg(feature = "gamepad")]
-        if let Some(p) = &mut pads {
-            let j = p.poll();
-            if pad_log && j != m.board.keys.joystick {
-                eprintln!("frame {n}: joystick {j:06b} (B2 B1 R L D U)");
-            }
-            m.board.keys.joystick = j;
-        }
-        if let Some(b) = &mut bridge {
-            b.pump(&mut m.board.rs232);
-        }
-
-        m.run_frame();
         n += 1;
-        let samples = m.board.audio.take_samples();
+        frame_no.store(n, Ordering::Release);
         if let Some(w) = wav {
             w.write(&samples).map_err(|e| format!("wav: {e}"))?;
         }
-        win.update_with_buffer(m.frame(), H_VIS, V_VIS)
-            .map_err(|e| e.to_string())?;
 
         // Frames go out on a steady clock. With sound, the queue depth only
         // trims that clock (the sound card's crystal and the host's drift
@@ -346,14 +450,16 @@ pub fn run(
         #[cfg_attr(not(feature = "audio"), allow(unused_mut))]
         let mut period = frame_time;
         #[cfg(feature = "audio")]
-        if let Some(snd) = sound {
+        if let Some(snd) = &sink {
             snd.push(&samples);
             let target = snd.rate as f64 / 20.0; // ~3 frames queued
             let q = snd.queued() as f64;
             let l = audio_level.map_or(q, |l| l + (q - l) / 32.0);
             audio_level = Some(l);
-            if q < target / 2.0 {
-                // Starting up, or after a stall: refill without waiting.
+            if q < target * 0.75 {
+                // Starting up, or after a stall (the host descheduling this
+                // thread for a few frames): refill at once rather than at the
+                // trim's 1%, which left the queue low for seconds.
                 next = Instant::now();
                 continue;
             }

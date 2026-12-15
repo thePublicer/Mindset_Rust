@@ -99,6 +99,10 @@ records it, headless too. `--help` lists every option. In the window, F11 is the
 System Configuration key and F12 its Reset key (as in the FPGA core): Alt+F11 opens the
 configuration menu, Alt+F12 is the BIOS's soft reset (hold Alt first), and Ctrl+Shift+R
 hard-resets the emulator. `--ram 384` fits the 384 KB an M1001 takes at most.
+The on-board beeper sounds when "Beeper On" is set in System Configuration (`--beeper-hz`
+sets its pitch, 2400 Hz by default). The machine runs on its own thread, paced by the
+sound card, so a hidden, minimized or covered window no longer slows it down or stutters
+the sound.
 
 ## Layout
 
