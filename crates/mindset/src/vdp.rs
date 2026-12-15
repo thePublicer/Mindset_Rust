@@ -42,6 +42,10 @@ pub struct Vdp {
     /// true = odd, drawn half a scan line (one line of this doubled
     /// raster) lower. Always even when not interlaced.
     pub field: bool,
+    /// Show the composite (TV) output instead of RGB: each line goes
+    /// through an NTSC encoder and a simple TV's decoder (`composite.rs`).
+    pub composite: bool,
+    ntsc: crate::composite::Scratch,
 }
 
 impl Default for Vdp {
@@ -66,6 +70,8 @@ impl Vdp {
             ext_video: None,
             frames: 0,
             field: false,
+            composite: false,
+            ntsc: Default::default(),
         }
     }
 
@@ -73,7 +79,9 @@ impl Vdp {
         let frame = std::mem::take(&mut self.frame);
         let ext = self.ext_video.take();
         let frames = self.frames;
+        let composite = self.composite;
         *self = Vdp::new();
+        self.composite = composite;
         self.frame = frame;
         self.ext_video = ext;
         self.frames = frames;
@@ -111,6 +119,31 @@ impl Vdp {
     /// First raster line of the active area in this field.
     pub fn active_top(&self) -> u16 {
         self.screen_dy() + self.field as u16
+    }
+
+    /// Fixed phase (`wreg=5` bit 8, BIOS INT EEh AH=06h AL bit 3): the
+    /// colour subcarrier starts every scan line at the same phase.
+    pub fn fixed_phase(&self) -> bool {
+        self.genlock_ctrl & (1 << 8) != 0
+    }
+
+    /// Colour subcarrier phase, in quarter cycles (0-3), at the start of
+    /// the scan line that raster line `v` belongs to. The raster has two
+    /// lines per scan line and 910 dots (113.75 subcarrier cycles) per
+    /// raster line, so a free-running subcarrier advances half a cycle
+    /// per scan line (227.5 cycles, the NTSC standard) and 3/4 of a cycle
+    /// per 525-line frame. Fixed phase restarts it every line.
+    pub fn line_phase(&self, v: usize) -> u8 {
+        if self.fixed_phase() {
+            return 0;
+        }
+        let dy = self.screen_dy() as usize;
+        // First raster line of this scan line (fields pair lines from
+        // dy + field on).
+        let start = v - ((v + dy + self.field as usize) & 1).min(v);
+        let lines = self.frames.wrapping_mul(V_TOTAL).wrapping_add(start as u64);
+        // 113.75 cycles = 455 quarter cycles per raster line.
+        ((lines * (H_TOTAL / 2)) & 3) as u8
     }
 
     /// Genlock (`wreg=5` bit 9, BIOS INT EEh AH=06h AL bit 0): colours
@@ -407,7 +440,10 @@ impl Vdp {
                 _ => pal[idx],
             };
         }
-        let _ = H_TOTAL;
+        if self.composite {
+            let phase = self.line_phase(v);
+            crate::composite::ntsc_line(&mut self.frame[row..row + H_VIS], phase, &mut self.ntsc);
+        }
     }
 }
 

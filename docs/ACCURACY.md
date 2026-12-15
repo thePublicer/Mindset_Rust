@@ -142,10 +142,14 @@ usual DAC beep.
    NV-RAMDISK driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
    ROM carts use the full 128 KB slots (see "Video Titler and 128 KB cartridges").
 9. Genlock's sync side is not modelled: the external picture is fed in already aligned to the
-   Mindset's raster, and the fixed-phase bit is stored but changes nothing (see "Genlock").
+   Mindset's raster (see "Genlock").
 10. Interlace follows the guide and the BIOS (see "Interlaced display"), but the field bit and
    the exact sync lengths are not documented: register 5 reads bit 7 set always, as in the RTL,
    and every frame is 525 lines.
+11. The composite output (`--composite`) is a model of a plain NTSC TV, not a measured one: box
+   filters for luma and chroma, no comb filter, no colour-burst PLL. Fixed phase is taken to mean
+   that the subcarrier restarts every scan line, with the line length unchanged (see "Fixed phase
+   and the composite output").
 
 ## GCP global modes
 
@@ -573,7 +577,7 @@ program):
 |---|---|---|
 | 0 | genlock | VDP register 5 bit 9 (0x0200) |
 | 2 | interlaced sync | display control (0x8322) bit 7 (see "Interlaced display") |
-| 3 | fixed phase | VDP register 5 bit 8 (0x0100) |
+| 3 | fixed phase | VDP register 5 bit 8 (0x0100) (see "Fixed phase and the composite output") |
 
 With genlock on, every palette colour whose key bit (bit 9 of the palette word, "key onto
 external video") is clear shows the external picture, border included; keyed colours stay
@@ -624,3 +628,43 @@ the RTL; the BIOS's VBlank handler reads the register and discards the value, so
 shows the field is unknown. Frames stay 525 raster lines (262.5 scan lines) whether interlaced
 or not. Effect: the DOS boot is unchanged (DOS never interlaces); mode 6 and the Titler run a few
 instructions apart because odd-field interrupts and fetch windows move.
+
+## Fixed phase and the composite output
+
+The guide says fixed-phase synchronization (INT EEh AH=06h AL bit 3, VDP register 5 bit 8)
+"provides more flexibility in pixel-by-pixel color mixing and prevents flashing on the display.
+However, it also changes the television display so that some pictures may appear distorted."
+Neither the FPGA core nor MAME has a composite output, so they ignore the bit. On an RGB monitor
+it changes nothing.
+
+It concerns the NTSC colour subcarrier (3.579545 MHz, a quarter of the 14.318 MHz pixel clock). A
+standard line is 227.5 subcarrier cycles, so the subcarrier's phase at the start of a line flips
+180° every line and moves on each frame. Detail near the subcarrier frequency, such as a 640-wide
+1100 pixel pattern (exactly one cycle), decodes on a TV as an "artifact" colour whose hue follows
+that phase: with the standard phase it alternates line by line and changes every frame (the
+"flashing"); with the phase fixed per line it is one steady colour, so dithered pixel patterns mix
+into new colours. A signal whose phase does not advance 180° per line is non-standard, hence "may
+appear distorted" on some sets.
+
+Software confirms that reading: Vyper reads GET SCREEN MODE and, only when BX bit 14 (TV
+operation) is set, calls AH=06h with AL=08h. That is the default configuration (BX = 4005h). Its
+hangar and tunnel scenes (from about frame 5500 after a key at 1850) draw walls in fine vertical
+stripes that are meant to blend into a solid colour on the TV. The Video Titler sets genlock but
+not fixed phase. A DOS utility on `dos.imd` (hex-digit arguments) and several programs on
+`test_c_boot.hdv` also call AH=06h.
+
+`--composite` shows what a TV would show. The emulator's raster line is half a scan line, so each
+of its 910 positions is one 14.318 MHz clock: 4 per subcarrier cycle (640-wide pixels are a
+quarter cycle, 320-wide ones half). Each line is encoded as Y + I cos θ + Q sin θ (θ in 90° steps)
+and decoded with a one-cycle box filter for luma, synchronous demodulation and a two-cycle box
+filter for chroma, then converted back to RGB. The subcarrier phase at a scan line's start is
+continuous with the standard line length: +180° per scan line (227.5 cycles) and +270° per
+525-raster-line frame (262.5 scan lines). With fixed phase it is 0° on every line.
+
+Checked with a 640x200 two-colour test program: a 1100 pattern decodes as alternating yellow and
+blue lines that turn green and magenta on the next frame, and as solid, steady magenta with fixed
+phase; flat colours come through unchanged (unit tests check both). Vyper's striped walls at
+frame 6000 become a solid rose under `--composite`. Not modelled: whether fixed phase lengthens
+the line to 228 cycles (912 clocks; that would also change the line and frame timing) or restarts
+the subcarrier at each line, since both give the same picture. The emulator keeps the timing.
+The composite view costs host speed (the DOS boot runs at ~490% of real time instead of ~1450%).

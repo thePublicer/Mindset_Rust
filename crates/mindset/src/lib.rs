@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod board;
 pub mod cart;
+pub mod composite;
 pub mod fdc;
 pub mod gcp;
 pub mod iotrap;

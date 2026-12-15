@@ -85,6 +85,9 @@ Run mode:
   --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
                         It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
+  --composite           Show the composite (TV) output: NTSC colour encoded and
+                        decoded, so fine patterns make artifact colours, steady with
+                        fixed phase (INT EEh AH=06h AL bit 3), else alternating
   --genlock <src>       External video for genlock (INT EEh AH=06h): a .png still,
                         a raw RGB24 file of 752x480 frames (one per frame, looped)
                         or - for such a stream on stdin, e.g. from
@@ -150,6 +153,7 @@ struct Args {
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
     genlock: Option<String>,
+    composite: bool,
     scale: usize,
     typing: Vec<(u64, String)>,
     joy: Vec<(u64, u8)>,
@@ -189,6 +193,7 @@ fn parse_args() -> Result<Args, String> {
         frames: None,
         screenshot: None,
         genlock: None,
+        composite: false,
         scale: 1,
         typing: Vec::new(),
         joy: Vec::new(),
@@ -271,6 +276,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--screenshot" => a.screenshot = Some(val("--screenshot")?.into()),
             "--genlock" => a.genlock = Some(val("--genlock")?),
+            "--composite" => a.composite = true,
             "--scale" => {
                 a.scale = val("--scale")?
                     .parse()
@@ -595,6 +601,7 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    m.board.vdp.composite = args.composite;
     let mut video_in = match &args.genlock {
         Some(spec) => Some(videoin::VideoIn::open(spec)?),
         None => None,
