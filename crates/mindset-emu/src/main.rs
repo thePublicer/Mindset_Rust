@@ -16,6 +16,7 @@ mod pointer;
 mod serial;
 #[cfg(feature = "audio")]
 mod sound;
+mod videoin;
 mod wav;
 #[cfg(feature = "window")]
 mod window;
@@ -84,6 +85,11 @@ Run mode:
   --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
                         It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
+  --genlock <src>       External video for genlock (INT EEh AH=06h): a .png still,
+                        a raw RGB24 file of 752x480 frames (one per frame, looped)
+                        or - for such a stream on stdin, e.g. from
+                        ffmpeg -i in.mp4 -vf scale=752:480 -r 60 -f rawvideo -pix_fmt rgb24 -
+                        Without it, transparent colours show black
 
 Debug:
   --trace               Log every instruction (very slow)
@@ -143,6 +149,7 @@ struct Args {
     headless: bool,
     frames: Option<u64>,
     screenshot: Option<PathBuf>,
+    genlock: Option<String>,
     scale: usize,
     typing: Vec<(u64, String)>,
     joy: Vec<(u64, u8)>,
@@ -181,6 +188,7 @@ fn parse_args() -> Result<Args, String> {
         headless: false,
         frames: None,
         screenshot: None,
+        genlock: None,
         scale: 1,
         typing: Vec::new(),
         joy: Vec::new(),
@@ -262,6 +270,7 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "--screenshot" => a.screenshot = Some(val("--screenshot")?.into()),
+            "--genlock" => a.genlock = Some(val("--genlock")?),
             "--scale" => {
                 a.scale = val("--scale")?
                     .parse()
@@ -586,6 +595,11 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    let mut video_in = match &args.genlock {
+        Some(spec) => Some(videoin::VideoIn::open(spec)?),
+        None => None,
+    };
+
     let start = Instant::now();
     if args.headless {
         let frames = args.frames.unwrap_or(300);
@@ -613,6 +627,9 @@ fn run() -> Result<(), String> {
             if let Some(b) = &mut bridge {
                 b.pump(&mut m.board.rs232);
             }
+            if let Some(v) = &mut video_in {
+                v.feed(&mut m);
+            }
             m.run_frame();
             let s = m.board.audio.take_samples();
             if let Some(w) = &mut wav {
@@ -628,6 +645,7 @@ fn run() -> Result<(), String> {
             args.pad_log,
             args.mouse_grab,
             bridge.as_mut(),
+            video_in.as_mut(),
             #[cfg(feature = "audio")]
             sound.as_ref(),
             &mut wav,

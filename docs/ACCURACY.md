@@ -141,6 +141,9 @@ usual DAC beep.
 8. Cartridge NVRAM follows the FPGA core: pure NVRAM in Cart 2 is a 32 KB window, while DOS's
    NV-RAMDISK driver expects a 128 KB cart, so a ramdisk holding more than ~32 KB would alias.
    ROM carts use the full 128 KB slots (see "Video Titler and 128 KB cartridges").
+9. Genlock's sync side is not modelled: the external picture is fed in already aligned to the
+   Mindset's raster, and the interlaced-sync and fixed-phase bits are stored but change nothing
+   (see "Genlock").
 
 ## GCP global modes
 
@@ -531,3 +534,55 @@ refresh DMA with execution (see "DRAM refresh") to 1.000x (best time-stretch mat
 envelope against the reference, 0.25% steps; correlation 0.60 -> 0.68). The spectrum matches the FPGA sim within ~1 dB up to
 16 kHz. The reference is darker above 1 kHz and its channels differ by 2.7% in gain, so it went
 through an analog path (the board's real output stage and the capture) that neither core models.
+
+## Video Titler and 128 KB cartridges
+
+The Developer's Guide memory map gives each cartridge slot 128 KB (Cart 1 80000-9FFFF, Cart 2
+C0000-DFFFF). The FPGA core maps a 64 KB window in Cart 1 and 32 KB in Cart 2, which is
+enough for the Hard Disk BIOS cart but not for the Video Titler v1.06: four 27256 EPROMs,
+128 KB. Its entry code copies from C800:0 and C700:0, so it is a
+Cart 2 cartridge (in Cart 1 it shows a blank screen). ROMs 2 and 4 are the low (even) and
+high (odd) bytes of the lower 64 KB; ROMs 1 and 3 are those of the upper 64 KB:
+
+    --cart2-lo rom2_27256.bin,rom1_27256.bin --cart2-hi rom4_27256.bin,rom3_27256.bin
+
+Each `-lo`/`-hi` list is concatenated, then the two sides are interleaved. A ROM bigger than
+the slot's window grows the window to 64 KB, and the rest is mapped at the slot's upper
+64 KB (zero-filled to 64 KB; writes there are ignored). Pure and hybrid NVRAM carts keep the
+core's windows. The Titler runs: title screen, "ARE YOU USING A PREVIEW MONITOR?", then the
+editor, and typed text appears in its preview window. The title screen uses genlock (see
+"Genlock").
+
+A later Hard Disk BIOS cart, x1.27, also loads this way. It hangs with the default drive
+type and boots with `--hd-type 0` (see "SASI drive types").
+
+## Genlock
+
+The FPGA core stores the palette key bit and VDP register 5 but has no video input, so it
+ignores both. The emulator takes an external picture with `--genlock`: a still PNG (scaled
+to the 752x480 raster), a raw RGB24 file of 752x480 frames (looped), or `-` for such a
+stream on stdin, one source frame per emulated frame (e.g. a clip or a webcam through
+`ffmpeg ... -vf scale=752:480 -r 60 -f rawvideo -pix_fmt rgb24 -`).
+
+The BIOS's SET DISPLAY SYNC FEATURES (INT EEh AH=06h) sets, from AL (traced with a test
+program):
+
+| AL bit | Function (guide) | Hardware |
+|---|---|---|
+| 0 | genlock | VDP register 5 bit 9 (0x0200) |
+| 2 | interlaced sync | display control (0x8322) bit 7 |
+| 3 | fixed phase | VDP register 5 bit 8 (0x0100) |
+
+With genlock on, every palette colour whose key bit (bit 9 of the palette word, "key onto
+external video") is clear shows the external picture, border included; keyed colours stay
+opaque. That follows the guide ("If genlock is enabled, only those colors with the key bit
+set are displayed"). The BIOS's default palettes have no key bits, so enabling genlock
+without setting a palette makes the whole screen transparent. The key is applied per pixel
+when each line is drawn, so it follows palette and register changes between lines.
+
+With no `--genlock` source, transparent colours show black. On real hardware genlock locks
+to the external sync, so with nothing plugged in the picture would lose sync instead.
+
+The Video Titler turns genlock on for its title screen and keys its text, so "MINDSET VIDEO
+TITLER" appears over the external picture. Its editor screen is opaque, with or without a
+preview monitor.

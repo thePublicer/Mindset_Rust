@@ -13,7 +13,7 @@ follows MAME's `mindset.cpp`.
 | 80186 PCB | Working | Interrupt controller (edge/level, SFNM), 3 timers @ CLKOUT/4, 2 DMA channels, RELREG |
 | Memory map | Working | 256/512 KB RAM, 32/128 KB VRAM, 32/64 KB BIOS |
 | Cartridges | Working | ROM up to the full 128 KB slot (flat or split LO/HI EPROMs, one per bank), pure and 4 KB hybrid NVRAM with save files; Hard Disk BIOS v1.02 cart installs; Video Titler v1.06 runs from Cart 2; DOS NV-RAMDISK on Cart 2 formats and keeps files |
-| VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster |
+| VDP | Working | All native + IBM modes, palette, border, screen position, VBlank/scanline IRQs, 752x480 raster, genlock overlay (`--genlock`: unkeyed colours show a PNG or an RGB24 video stream) |
 | GCP blitter | Working | Pattern fill, fast copy, bit-shifted ROP blit, masks, transparency |
 | System / sound / keyboard MCUs | Working | Real firmware on a cycle-exact MCS-48/UPI-41 core, lock-stepped |
 | Floppy (i8272A) | Working | Raw `.IMG/.DSK` + `.IMD`, DMA, MFM byte pacing, 300 RPM rotation (sector latency, index-to-index search and format), SPECIFY step rate, head load/unload and settle, 500 ms motor spin-up, overrun errors (IMD disks writable in memory), Vyper/Chess/GW-BASIC layouts |
@@ -59,6 +59,16 @@ Run `A:NVWPFMT` once to format it. The Hard Disk BIOS cartridge loads from its t
 `--cart1-lo Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin --cart1-hi Mindset-HardDisk-Cart-HI-U1-27C64-0375.bin`
 (add `--cart1-nvram-file` for its 4 KB NVRAM). The Video Titler cart (four 27256 EPROMs) goes in
 Cart 2: `--cart2-lo rom2_27256.bin,rom1_27256.bin --cart2-hi rom4_27256.bin,rom3_27256.bin`.
+
+Genlock: programs that turn it on (INT EEh AH=06h; the Video Titler does) show an external
+picture through every palette colour without the key bit. Give it a still or a video:
+
+```bash
+./target/release/mindset --bios boot.rom --cart2-lo rom2_27256.bin,rom1_27256.bin \
+  --cart2-hi rom4_27256.bin,rom3_27256.bin --genlock camera.png
+ffmpeg -i clip.mp4 -vf scale=752:480 -r 60 -f rawvideo -pix_fmt rgb24 - | \
+  ./target/release/mindset --bios boot.rom ... --genlock -
+```
 
 Hard disk `C:` (Slot 2 SASI; the M1001 needs the Hard Disk BIOS cart, the Mindset II BIOS
 has it built in):

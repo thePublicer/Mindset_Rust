@@ -33,6 +33,10 @@ pub struct Vdp {
     pub vcnt: u16,
     /// 752x480 0x00RRGGBB framebuffer.
     pub frame: Vec<u32>,
+    /// External video input (752x480 0x00RRGGBB, the same raster as
+    /// `frame`), shown through unkeyed colours while genlock is on.
+    /// `None` = no source connected: those colours show black.
+    pub ext_video: Option<Vec<u32>>,
     pub frames: u64,
 }
 
@@ -55,15 +59,18 @@ impl Vdp {
             palette: [0; 16],
             vcnt: 0,
             frame: vec![0; H_VIS * V_VIS],
+            ext_video: None,
             frames: 0,
         }
     }
 
     pub fn reset(&mut self) {
         let frame = std::mem::take(&mut self.frame);
+        let ext = self.ext_video.take();
         let frames = self.frames;
         *self = Vdp::new();
         self.frame = frame;
+        self.ext_video = ext;
         self.frames = frames;
     }
 
@@ -87,6 +94,17 @@ impl Vdp {
     }
     fn wreg(&self) -> u16 {
         self.dispctrl & 7
+    }
+
+    /// Genlock (`wreg=5` bit 9, BIOS INT EEh AH=06h AL bit 0): colours
+    /// whose palette key bit is clear become transparent.
+    pub fn genlock(&self) -> bool {
+        self.genlock_ctrl & (1 << 9) != 0
+    }
+
+    /// Palette entry `i` has the key bit set (stays visible under genlock).
+    pub fn keyed(&self, i: usize) -> bool {
+        self.pal_genlock & (1 << i) != 0
     }
 
     /// Display-bank select (`wreg=5` bit 11): 0xB8000 vs 0xB0000 on 128 KB.
@@ -283,10 +301,9 @@ impl Vdp {
     fn render_line(&mut self, v: usize, vram: &[u8], vram_128k: bool) {
         let dx = self.screen_dx() as usize;
         let dy = self.screen_dy() as usize;
-        let border = self.rgb(self.borderidx);
         let row = v * H_VIS;
         let active_row = v >= dy && v < dy + 400;
-        let ay = v.wrapping_sub(dy);
+        let ay = if active_row { v - dy } else { 0 };
         let bank_base: usize = if self.bank_sel() { 8000 } else { 0 };
         let base_word = self.scan_word(vram_128k, 0);
         let rd = |a14: usize| -> u16 {
@@ -297,17 +314,35 @@ impl Vdp {
         let lp = self.large_pixels();
         let (row_off, mode) = self.layout(ay);
         let row_off = bank_base + row_off;
-        let pal: [u32; 16] = std::array::from_fn(|i| self.rgb(i as u8));
+        // Index 16 = the black the display shows in unsupported modes.
+        let mut pal: [u32; 17] = std::array::from_fn(|i| if i < 16 { self.rgb(i as u8) } else { 0 });
+        // Genlock: unkeyed colours show the external video (black if none).
+        let mut clear = [false; 17];
+        if self.genlock() {
+            for (i, c) in clear.iter_mut().take(16).enumerate() {
+                *c = !self.keyed(i);
+            }
+        }
+        let ext = self.ext_video.as_deref().map(|e| &e[row..row + H_VIS]);
+        if ext.is_none() {
+            for (p, c) in pal.iter_mut().zip(clear.iter_mut()) {
+                if *c {
+                    *p = 0;
+                    *c = false;
+                }
+            }
+        }
+        let border = self.borderidx as usize;
         let line = &mut self.frame[row..row + H_VIS];
         for (h, out) in line.iter_mut().enumerate() {
-            let px = if active_row && h >= dx && h < dx + 640 {
+            let idx = if active_row && h >= dx && h < dx + 640 {
                 let ax = h - dx;
                 let axh = ax >> 1;
                 match mode {
                     0 => {
                         let w = rd(row_off + (axh >> 2));
                         let sub = axh & 3;
-                        pal[((w >> (12 - 4 * sub)) & 15) as usize]
+                        ((w >> (12 - 4 * sub)) & 15) as usize
                     }
                     1 | 2 => {
                         let (word, sub) = if mode == 1 && lp {
@@ -316,31 +351,34 @@ impl Vdp {
                             (ax >> 3, ax & 7)
                         };
                         let w = rd(row_off + word);
-                        let p2 = ((w >> (14 - 2 * sub)) & 3) as u8;
+                        let p2 = ((w >> (14 - 2 * sub)) & 3) as usize;
                         if mode == 1 {
-                            pal[[0, 1, 4, 5][p2 as usize]]
+                            [0, 1, 4, 5][p2]
                         } else {
-                            pal[(p2 << 2) as usize]
+                            p2 << 2
                         }
                     }
                     3 => {
                         let w = rd(row_off + (axh >> 4));
-                        pal[((w >> (15 - (axh & 15))) & 1) as usize]
+                        ((w >> (15 - (axh & 15))) & 1) as usize
                     }
                     4 => {
                         let w = rd(row_off + (ax >> 4));
-                        pal[if (w >> (15 - (ax & 15))) & 1 != 0 {
+                        if (w >> (15 - (ax & 15))) & 1 != 0 {
                             4
                         } else {
                             0
-                        }]
+                        }
                     }
-                    _ => 0,
+                    _ => 16,
                 }
             } else {
                 border
             };
-            *out = px;
+            *out = match ext {
+                Some(e) if clear[idx] => e[h],
+                _ => pal[idx],
+            };
         }
         let _ = H_TOTAL;
     }
@@ -359,6 +397,34 @@ mod tests {
         v.io_write(false, 3, 0x0701); // sw = 1_0000_0111 -> B=4 R=7
         assert_eq!(v.palette[3], 0x107);
         assert_eq!(v.borderidx, 4);
+    }
+
+    #[test]
+    fn genlock_shows_external_video_through_unkeyed_colours() {
+        let mut v = Vdp::new();
+        let vram = vec![0u8; 0x20000];
+        v.io_write(true, 3, 0x0001); // wreg = 1
+        v.io_write(false, 3, 0x0000); // borderidx = 0
+        v.io_write(true, 3, 0x0004); // wreg = 4
+        v.io_write(false, 3, 0x0700); // palette 0 = red, key clear
+        v.io_write(true, 3, 0x0001);
+        v.io_write(false, 3, 0x0000); // border = 0 again
+        let line = |v: &mut Vdp| {
+            v.vcnt = 0;
+            v.end_line(&vram, false);
+            v.frame[0]
+        };
+        assert_eq!(line(&mut v), 0xFF0000);
+        v.io_write(true, 3, 0x0005); // wreg = 5
+        v.io_write(false, 3, 0x0200); // genlock on
+        assert_eq!(line(&mut v), 0, "no source: transparent shows black");
+        v.ext_video = Some(vec![0x123456; H_VIS * V_VIS]);
+        assert_eq!(line(&mut v), 0x123456);
+        v.io_write(true, 3, 0x0001);
+        v.io_write(false, 3, 0x0000);
+        v.io_write(true, 3, 0x0004);
+        v.io_write(false, 3, 0x0702); // red, key set: opaque
+        assert_eq!(line(&mut v), 0xFF0000);
     }
 
     #[test]

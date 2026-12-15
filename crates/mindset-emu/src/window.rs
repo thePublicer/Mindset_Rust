@@ -285,6 +285,7 @@ pub fn run(
     pad_log: bool,
     mouse_grab: bool,
     mut bridge: Option<&mut crate::serial::TcpBridge>,
+    video_in: Option<&mut crate::videoin::VideoIn>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
@@ -338,7 +339,7 @@ pub fn run(
     let mut shown = vec![0u32; H_VIS * V_VIS];
     std::thread::scope(|sc| -> Result<(), String> {
         let emu = sc.spawn(|| {
-            let r = emulate(&shared, &frame_no, &stop, frames, sink, wav);
+            let r = emulate(&shared, &frame_no, &stop, frames, sink, video_in, wav);
             done.store(true, Ordering::Release);
             r
         });
@@ -422,6 +423,7 @@ fn emulate(
     stop: &AtomicBool,
     frames: Option<u64>,
     sink: Sink,
+    mut video_in: Option<&mut crate::videoin::VideoIn>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
     #[cfg(not(feature = "audio"))]
@@ -433,7 +435,14 @@ fn emulate(
     let mut n = 0u64;
     while !stop.load(Ordering::Acquire) && frames.is_none_or(|f| n < f) {
         let samples = {
+            // A stream (stdin) may block: read it before taking the lock.
+            if let Some(v) = video_in.as_deref_mut() {
+                v.next();
+            }
             let mut m = shared.lock().unwrap();
+            if let Some(v) = video_in.as_deref() {
+                v.store(&mut m);
+            }
             m.run_frame();
             m.board.audio.take_samples()
         };
