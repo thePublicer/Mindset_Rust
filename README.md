@@ -21,7 +21,7 @@ follows MAME's `mindset.cpp`.
 | Keyboard input | Working | Matrix (no diodes: rectangles ghost, `--no-ghosting` to turn off) + window key mapping; verified by typing at the DOS prompt; `--type` for scripted runs |
 | Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; `--mouse-port a|b` picks the controller port (default B; tschak909's MOUSE.EXE reads A); click the window to capture the pointer (Ctrl+Shift+G releases; macOS, Windows and Linux/X11); capture and release play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
-| Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, stereo module |
+| Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, Stereo Sound Module (`--stereo`: second CSP on the right channel, verified through the BIOS sound calls) |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
 | RS-232 | Working | Slot 1 INS8250 module (`--rs232`): BIOS detects it, DOS `AUX` sends and receives over a TCP bridge or a loopback plug |
 
@@ -99,7 +99,8 @@ records it, headless too. `--help` lists every option. In the window, F11 is the
 System Configuration key and F12 its Reset key (as in the FPGA core): Alt+F11 opens the
 configuration menu, Alt+F12 is the BIOS's soft reset (hold Alt first), and Ctrl+Shift+R
 hard-resets the emulator. `--ram 384` fits the 384 KB an M1001 takes at most.
-The on-board beeper sounds when "Beeper On" is set in System Configuration (`--beeper-hz`
+`--stereo` fits the Stereo Sound Module in slot 0: a second sound processor on the right
+channel (without it the on-board one plays on both). The on-board beeper sounds when "Beeper On" is set in System Configuration (`--beeper-hz`
 sets its pitch, 2400 Hz by default). The machine runs on its own thread, paced by the
 sound card, so a hidden, minimized or covered window no longer slows it down or stutters
 the sound.

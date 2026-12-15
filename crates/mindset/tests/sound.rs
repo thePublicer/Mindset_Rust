@@ -160,19 +160,29 @@ fn real_firmware() -> Option<Board> {
 }
 
 fn host_write(b: &mut Board, a0: u16, v: u8) {
+    host_write_at(b, 0x82A0, a0, v);
+}
+
+/// `host_write` to the CSP at `base` (0x82A0 on board, 0x8080 Slot 0).
+fn host_write_at(b: &mut Board, base: u16, a0: u16, v: u8) {
     for _ in 0..100_000 {
-        if b.io_read(0x82A2, LO) & 2 == 0 {
+        if b.io_read(base + 2, LO) & 2 == 0 {
             break;
         }
         run(b, 1);
     }
-    b.io_write(0x82A0 + a0 * 2, LO, v as u16);
+    b.io_write(base + a0 * 2, LO, v as u16);
     run(b, 1);
 }
 
 fn poke(b: &mut Board, addr: u8, v: u8) {
     host_write(b, 1, addr);
     host_write(b, 0, v);
+}
+
+fn poke_at(b: &mut Board, base: u16, addr: u8, v: u8) {
+    host_write_at(b, base, 1, addr);
+    host_write_at(b, base, 0, v);
 }
 
 /// Fundamental (rising crossings of +/-30% of the peak) and peak of `s`.
@@ -304,4 +314,50 @@ fn real_firmware_mode4_see_through() {
     poke(&mut b, 0x50, 0x01);
     run(&mut b, 20_000);
     assert!((0x17C..0x27C).contains(&b.snd.pc), "pc {:03X}", b.snd.pc);
+}
+
+/// The Stereo Sound Module (Slot 0, 0x8080) is a second CSP running the same
+/// firmware (the module's ROM dump is 253006-001 too) on the right channel.
+/// Here the on-board CSP plays a mode 3 voice on the left while the module,
+/// in see-through mode, takes a square wave written straight to its input
+/// register (module address + 2, as the guide says): no crosstalk either
+/// way.
+#[test]
+fn real_firmware_stereo_module() {
+    let Some(mut b) = real_firmware() else {
+        return;
+    };
+    let roms = RomSet::from_boot_rom(&boot_rom().unwrap()).unwrap();
+    b.stereo_en = true;
+    b.stereo.load_rom(&roms.snd_mcu);
+    b.reset();
+    b.audio.set_rate(FILTER_RATE);
+    run(&mut b, 20_000);
+
+    poke(&mut b, 0x1C, 0xFF);
+    let count = (500.0f64 * 6.5536).round() as u16;
+    poke(&mut b, 0x2C, count as u8); // voice 6
+    poke(&mut b, 0x2E, (count >> 8) as u8);
+    poke(&mut b, 0x50, 0x04);
+    poke_at(&mut b, 0x8080, 0x50, 0x08);
+    run(&mut b, 20_000);
+    assert_eq!(b.audio.st.vol, 0x80);
+
+    b.audio.take_samples();
+    for i in 0..400 {
+        b.io_write(0x8082, LO, if i % 2 == 0 { 0xE0 } else { 0x20 });
+        run(&mut b, 4800); // 1.25 kHz (not a harmonic of 500 Hz)
+    }
+    let out = b.audio.take_samples();
+    let l: Vec<i32> = out[out.len() / 4..].iter().map(|x| x[0] as i32).collect();
+    let r: Vec<i32> = out[out.len() / 4..].iter().map(|x| x[1] as i32).collect();
+    let (fl, _) = pitch(&l);
+    let (fr, _) = pitch(&r);
+    eprintln!("stereo module: left {fl:.1} Hz, right {fr:.1} Hz");
+    assert!((fl - 500.0).abs() < 5.0, "left {fl:.1} Hz");
+    assert!((fr - 1250.0).abs() < 8.0, "right {fr:.1} Hz");
+    // Each channel carries only its own CSP.
+    assert!(fundamental(&l, 1250.0) < 50.0, "right leaks into left");
+    assert!(fundamental(&r, 500.0) < 50.0, "left leaks into right");
+    assert!(fundamental(&l, 500.0) > 1000.0 && fundamental(&r, 1250.0) > 1000.0);
 }
