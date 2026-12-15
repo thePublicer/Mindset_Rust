@@ -30,6 +30,9 @@ ROMs (one of):
 Machine:
   --m1001               Force 256 KB RAM / 32 KB VRAM
   --mindset2            Force 512 KB RAM / 128 KB VRAM
+  --ram 256|384|512     System RAM in KB (default: 256 on the M1001, 512 on the
+                        Mindset II; the M1001 takes 384 KB at most, with a RAM
+                        card in the rear expansion slots)
   --stereo              Fit the Slot 0 stereo sound module
   --rtc <time>          Real-time clock at power-on: host, or YYYY-MM-DDTHH:MM:SS
                         (default: host in a window, 1985-01-01T00:00:00 headless,
@@ -128,6 +131,7 @@ struct Args {
     rs232: Option<String>,
     rtc: Option<String>,
     mouse_on_a: bool,
+    ram_kb: Option<u32>,
     no_ghosting: bool,
     rs232_baud: u32,
     rs232_log: bool,
@@ -164,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
         rs232: None,
         rtc: None,
         mouse_on_a: false,
+        ram_kb: None,
         no_ghosting: false,
         rs232_baud: 9600,
         rs232_log: false,
@@ -191,6 +196,14 @@ fn parse_args() -> Result<Args, String> {
             "--rom-dir" => a.rom_dir = Some(val("--rom-dir")?.into()),
             "--m1001" => a.model = Model::M1001,
             "--mindset2" => a.model = Model::Mindset2,
+            "--ram" => {
+                a.ram_kb = Some(match val("--ram")?.as_str() {
+                    "256" => 256,
+                    "384" => 384,
+                    "512" => 512,
+                    v => return Err(format!("--ram {v}: expected 256, 384 or 512")),
+                })
+            }
             "--stereo" => a.stereo = true,
             "--no-ghosting" => a.no_ghosting = true,
             "--nvram" => a.nvram = Some(val("--nvram")?.into()),
@@ -382,6 +395,7 @@ fn run() -> Result<(), String> {
     let cfg = Config {
         model: args.model,
         stereo: args.stereo,
+        ram_kb: args.ram_kb,
     };
     let mut m = Machine::new(&roms, &cfg);
     m.trace = args.trace;
@@ -516,7 +530,7 @@ fn run() -> Result<(), String> {
         } else {
             "M1001"
         },
-        if m.board.ram_512k { 512 } else { 256 },
+        m.board.ram_top / 1024,
         if m.board.vram_128k { 128 } else { 32 },
         roms.bios.len() / 1024
     );

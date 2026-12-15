@@ -20,6 +20,10 @@ pub enum Model {
 pub struct Config {
     pub model: Model,
     pub stereo: bool,
+    /// System RAM in KB (256, 384 or 512), overriding the model's. The
+    /// original Mindset takes 384 KB at most: 256 KB with the disk unit's
+    /// 192 KB, plus a RAM card in the rear expansion slots.
+    pub ram_kb: Option<u32>,
 }
 
 impl Default for Config {
@@ -27,6 +31,7 @@ impl Default for Config {
         Config {
             model: Model::Auto,
             stereo: false,
+            ram_kb: None,
         }
     }
 }
@@ -49,7 +54,8 @@ impl Machine {
             Model::M1001 => false,
             Model::Mindset2 => true,
         };
-        board.ram_512k = big;
+        let ram_kb = cfg.ram_kb.unwrap_or(if big { 512 } else { 256 });
+        board.ram_top = ram_kb.clamp(64, 512) * 1024;
         board.vram_128k = big;
         board.stereo_en = cfg.stereo;
         board.bios[..roms.bios.len()].copy_from_slice(&roms.bios);

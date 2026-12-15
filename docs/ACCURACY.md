@@ -63,6 +63,15 @@ themselves are not confirmed. The mouse and joystick buffers are combined with t
 columns as before (not through the ghost paths). `--no-ghosting` gives the RTL's
 behaviour; `crates/mindset/tests/keyboard.rs` checks the firmware's rejection.
 
+## Memory size and the Reset key
+
+The M1001 takes 384 KB of system RAM at most (Tech Time Traveller's video: 256 KB with the
+disk unit's 192 KB, plus a RAM card in the rear expansion slots). `--ram 384` maps RAM up to
+0x5FFFF; the BIOS reports "RAM = 384k bytes" and DOS CHKDSK 393,216 bytes. The FPGA core
+offers 256 or 512 KB only. F12 is the keyboard's Reset key as in the core (it was an
+emulator reset before), so Alt+F12 does the BIOS soft reset the video shows; Alt must go
+down first, since the two keys landing in the same scan do nothing.
+
 ## Where this is more precise than the FPGA core
 
 - CPU instruction timing uses the 80186 data-sheet clock counts plus a bus interface unit

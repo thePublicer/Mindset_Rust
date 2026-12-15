@@ -6,7 +6,7 @@ use mindset::keyboard::{keys as K, Key};
 use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::Machine;
-use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{Key as HK, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 fn map_key(k: HK) -> Option<Key> {
     Some(match k {
@@ -57,6 +57,7 @@ fn map_key(k: HK) -> Option<Key> {
         HK::F9 => K::F9,
         HK::F10 => K::F10,
         HK::F11 => K::SYS_CONFIG,
+        HK::F12 => K::RESET,
         HK::Escape => K::ESC,
         HK::Minus => K::MINUS,
         HK::Equal => K::EQUALS,
@@ -234,7 +235,8 @@ impl HostMouse {
     }
 }
 
-const TITLE: &str = "Mindset — F12: reset, F11: System Configuration, click: capture mouse";
+const TITLE: &str =
+    "Mindset — Alt+F12: reset, Alt+F11: System Configuration, Ctrl+Shift+R: hard reset, click: capture mouse";
 const TITLE_CAPTURED: &str = "Mindset — mouse captured: Ctrl+Shift+G releases";
 
 #[allow(clippy::too_many_arguments)]
@@ -257,7 +259,7 @@ pub fn run(
         if crate::pointer::supported() {
             TITLE
         } else {
-            "Mindset — F12: reset, F11: System Configuration"
+            "Mindset — Alt+F12: reset, Alt+F11: System Configuration, Ctrl+Shift+R: hard reset"
         },
         H_VIS,
         V_VIS,
@@ -287,9 +289,6 @@ pub fn run(
     let mut held: Vec<HK> = Vec::new();
     let mut n = 0u64;
     while win.is_open() && frames.is_none_or(|f| n < f) {
-        if win.is_key_pressed(HK::F12, KeyRepeat::No) {
-            m.reset();
-        }
         let now_held = win.get_keys();
         for k in &held {
             if !now_held.contains(k) {
@@ -309,6 +308,11 @@ pub fn run(
                     .any(|k| matches!(k, HK::LeftShift | HK::RightShift))
         };
         let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
+        // Ctrl+Shift+R: hard reset (the keyboard's own Reset key is F12;
+        // Alt+Reset is the BIOS's soft reset).
+        if ctrl_shift(&now_held) && now_held.contains(&HK::R) && !held.contains(&HK::R) {
+            m.reset();
+        }
         held = now_held;
         if mouse_grab && n == 0 {
             mouse.grab(&mut win);

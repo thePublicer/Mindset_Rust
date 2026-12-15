@@ -53,7 +53,8 @@ const RP_WINDOW_TU: u64 = 640 * TU_DOT;
 
 pub struct Board {
     // Configuration
-    pub ram_512k: bool,
+    /// End of system RAM from address 0 (256, 384 or 512 KB).
+    pub ram_top: u32,
     pub vram_128k: bool,
     pub bios_64k: bool,
     pub stereo_en: bool,
@@ -131,7 +132,7 @@ fn nvram_default(i: usize) -> u8 {
 impl Board {
     pub fn new() -> Self {
         Board {
-            ram_512k: false,
+            ram_top: 0x40000,
             vram_128k: false,
             bios_64k: false,
             stereo_en: false,
@@ -355,7 +356,7 @@ impl Board {
         let a = a & 0xFFFFE;
         let w = |buf: &[u8], i: usize| buf[i] as u16 | (buf[i + 1] as u16) << 8;
         let top = a >> 16;
-        if (self.ram_512k && a < 0x80000) || (!self.ram_512k && a < 0x40000) {
+        if a < self.ram_top {
             return w(&self.ram, a as usize);
         }
         let cart = match top {
@@ -439,7 +440,7 @@ impl Board {
                 buf[i + 1] = (d >> 8) as u8;
             }
         };
-        if (self.ram_512k && a < 0x80000) || (!self.ram_512k && a < 0x40000) {
+        if a < self.ram_top {
             put(&mut self.ram, a as usize);
         } else if self.is_vram(a) {
             put(&mut self.vram, (a & 0x1FFFF) as usize);
