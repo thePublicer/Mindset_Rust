@@ -126,27 +126,8 @@ fn boot_rom() -> Option<PathBuf> {
 /// does: a 1000 Hz beep comes out at ~985 Hz with the 12 MHz crystal.
 #[test]
 fn real_firmware_pc_speaker_pitch() {
-    let Some(path) = boot_rom() else {
-        eprintln!("skipped: set MINDSET_BOOT_ROM to run");
+    let Some(mut b) = real_firmware() else {
         return;
-    };
-    let roms = RomSet::from_boot_rom(&path).unwrap();
-    let mut b = board_with(&roms.snd_mcu, false);
-    run(&mut b, 20_000);
-
-    let host_write = |b: &mut Board, a0: u16, v: u8| {
-        for _ in 0..100_000 {
-            if b.io_read(0x82A2, LO) & 2 == 0 {
-                break;
-            }
-            run(b, 1);
-        }
-        b.io_write(0x82A0 + a0 * 2, LO, v as u16);
-        run(b, 1);
-    };
-    let poke = |b: &mut Board, addr: u8, v: u8| {
-        host_write(b, 1, addr);
-        host_write(b, 0, v);
     };
     let inc = 0x7701DC / 1193u32;
     poke(&mut b, 0x00, inc as u8);
@@ -159,8 +140,44 @@ fn real_firmware_pc_speaker_pitch() {
         .iter()
         .map(|x| x[0] as i32)
         .collect();
+    let (freq, peak) = pitch(&s);
+    eprintln!("real firmware PC-speaker tone: {freq:.1} Hz (peak {peak})");
+    assert!((965.0..=1005.0).contains(&freq), "{freq:.1} Hz");
+}
+
+/// The real Sound MCU firmware after 20,000 ticks, and its host protocol:
+/// a write to the command port (0x82A2) sets the firmware's RAM pointer,
+/// a data write (0x82A0) stores through it.
+fn real_firmware() -> Option<Board> {
+    let Some(path) = boot_rom() else {
+        eprintln!("skipped: set MINDSET_BOOT_ROM to run");
+        return None;
+    };
+    let roms = RomSet::from_boot_rom(&path).unwrap();
+    let mut b = board_with(&roms.snd_mcu, false);
+    run(&mut b, 20_000);
+    Some(b)
+}
+
+fn host_write(b: &mut Board, a0: u16, v: u8) {
+    for _ in 0..100_000 {
+        if b.io_read(0x82A2, LO) & 2 == 0 {
+            break;
+        }
+        run(b, 1);
+    }
+    b.io_write(0x82A0 + a0 * 2, LO, v as u16);
+    run(b, 1);
+}
+
+fn poke(b: &mut Board, addr: u8, v: u8) {
+    host_write(b, 1, addr);
+    host_write(b, 0, v);
+}
+
+/// Fundamental (rising crossings of +/-30% of the peak) and peak of `s`.
+fn pitch(s: &[i32]) -> (f64, i32) {
     let peak = s.iter().map(|v| v.abs()).max().unwrap();
-    assert!(peak > 2000, "no tone (peak {peak})");
     let (hi, lo) = (peak * 3 / 10, -peak * 3 / 10);
     let (mut state, mut xs) = (0, Vec::new());
     for (i, &v) in s.iter().enumerate() {
@@ -173,9 +190,118 @@ fn real_firmware_pc_speaker_pitch() {
             state = -1;
         }
     }
-    assert!(xs.len() >= 10);
-    let period = (xs[xs.len() - 1] - xs[0]) as f64 / (xs.len() - 1) as f64 / FILTER_RATE as f64;
-    let freq = 1.0 / period;
-    eprintln!("real firmware PC-speaker tone: {freq:.1} Hz (peak {peak})");
-    assert!((965.0..=1005.0).contains(&freq), "{freq:.1} Hz");
+    assert!(xs.len() >= 10, "no tone (peak {peak})");
+    let period = (xs[xs.len() - 1] - xs[0]) as f64 / (xs.len() - 1) as f64;
+    (FILTER_RATE as f64 / period, peak)
+}
+
+/// Amplitude of the `hz` component of `s` (whole periods, filter rate).
+fn fundamental(s: &[i32], hz: f64) -> f64 {
+    let per = FILTER_RATE as f64 / hz;
+    let n = ((s.len() as f64 / per).floor() * per) as usize;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, &v) in s[..n].iter().enumerate() {
+        let ph = std::f64::consts::TAU * hz * i as f64 / FILTER_RATE as f64;
+        re += v as f64 * ph.cos();
+        im += v as f64 * ph.sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / n as f64
+}
+
+/// Mode 3 ("max voice", SET SOUND MODE BL=4 = firmware RAM 0x50 bit 2):
+/// six ramp voices, a 16-bit phase accumulator each stepped once per
+/// 80-cycle (10 kHz) loop, so pitch = count / 6.5536 as the developer's
+/// guide (table 5-2) says. The six phase bytes take turns on the one DAC
+/// for 8, 14, 12, 12, 12 and 22 of the 80 cycles, so voice 6 is louder
+/// than voice 1: the integrating DAC has to see that.
+#[test]
+fn real_firmware_mode3_six_voices() {
+    let Some(mut b) = real_firmware() else {
+        return;
+    };
+    // Frequency count lo/hi addresses: voices 1-2 in register bank 0,
+    // voices 3-6 at 0x20 + 4n (phase bytes in between).
+    const FREQ: [(u8, u8); 6] = [
+        (0x00, 0x01),
+        (0x02, 0x03),
+        (0x20, 0x22),
+        (0x24, 0x26),
+        (0x28, 0x2A),
+        (0x2C, 0x2E),
+    ];
+    poke(&mut b, 0x1C, 0xFF); // the one volume register
+    poke(&mut b, 0x50, 0x04);
+    let mut amps = Vec::new();
+    for (v, &(lo, hi)) in FREQ.iter().enumerate() {
+        for &(l, h) in &FREQ {
+            poke(&mut b, l, 0);
+            poke(&mut b, h, 0);
+        }
+        let hz = 300.0 + 100.0 * v as f64;
+        let count = (hz * 6.5536).round() as u16;
+        poke(&mut b, lo, count as u8);
+        poke(&mut b, hi, (count >> 8) as u8);
+        run(&mut b, 240_000);
+        let s: Vec<i32> = capture(&mut b, 720_000)
+            .iter()
+            .map(|x| x[0] as i32)
+            .collect();
+        let (f, _) = pitch(&s);
+        let amp = fundamental(&s, hz);
+        eprintln!(
+            "mode 3 voice {}: {f:.1} Hz (count {count}), fundamental {amp:.0}",
+            v + 1
+        );
+        assert!((f - hz).abs() < hz * 0.01, "voice {} at {f:.1} Hz", v + 1);
+        assert_eq!(b.audio.ob.vol, 0xFF);
+        amps.push(amp);
+    }
+    // Loudness follows each voice's share of the loop: 8, 14, 12, 12, 12
+    // and 22 cycles.
+    for (v, share) in [8.0, 14.0, 12.0, 12.0, 12.0, 22.0].iter().enumerate() {
+        let r = amps[v] / amps[0] * 8.0 / share;
+        assert!(
+            (0.85..1.15).contains(&r),
+            "voice {} level {r:.2} of its share",
+            v + 1
+        );
+    }
+}
+
+/// Mode 4 ("see-through", BL=8 = RAM 0x50 bit 3): the firmware sets the
+/// volume to 0x80 (the guide's "one-half the maximum volume") and copies
+/// the last byte the CPU wrote to the command port (the guide's "CSP input
+/// register": the CSP address + 2) to the DAC, every 6 cycles (7.5 us),
+/// ~22 us after the write.
+#[test]
+fn real_firmware_mode4_see_through() {
+    let Some(mut b) = real_firmware() else {
+        return;
+    };
+    poke(&mut b, 0x50, 0x08);
+    run(&mut b, 1000);
+    assert_eq!(b.audio.ob.vol, 0x80);
+    for v in [0x00u8, 0x40, 0xC0, 0xFF] {
+        b.io_write(0x82A2, LO, v as u16);
+        // Interrupt entry, the 8-cycle IBF handler and up to one 6-cycle
+        // loop: ~18 cycles, the guide's "approximately 22 microseconds".
+        run(&mut b, 300);
+        assert_eq!(b.audio.ob.wave, v, "DAC did not follow {v:02X}");
+    }
+    // A 1 kHz square wave written straight to the port, as a program
+    // playing samples would, comes out at 1 kHz.
+    b.audio.take_samples();
+    for i in 0..400 {
+        b.io_write(0x82A2, LO, if i % 2 == 0 { 0xE0 } else { 0x20 });
+        run(&mut b, 6000);
+    }
+    let s: Vec<i32> = b.audio.take_samples().iter().map(|x| x[0] as i32).collect();
+    let (f, peak) = pitch(&s[s.len() / 4..]);
+    eprintln!("mode 4 square: {f:.1} Hz, peak {peak}");
+    assert!((f - 1000.0).abs() < 5.0, "{f:.1} Hz");
+    // Writing the mode byte leaves see-through mode (each mode's loop
+    // clears the byte on entry and polls it): here into mode 1's loop.
+    poke(&mut b, 0x50, 0x01);
+    run(&mut b, 20_000);
+    assert!((0x17C..0x27C).contains(&b.snd.pc), "pc {:03X}", b.snd.pc);
 }

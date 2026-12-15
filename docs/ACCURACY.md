@@ -72,7 +72,32 @@ offers 256 or 512 KB only. F12 is the keyboard's Reset key as in the core (it wa
 emulator reset before), so Alt+F12 does the BIOS soft reset the video shows; Alt must go
 down first, since the two keys landing in the same scan do nothing.
 
-## Beeper
+## Sound modes 3 and 4
+
+The custom sound processor (CSP) is the Sound 8042 running its own firmware (253006-001), which
+the emulator runs cycle by cycle, so all four modes come from the real code; nothing is modelled
+per mode. SET SOUND MODE (INT EEh AH=24h, BL = 1/2/4/8) ends up in firmware RAM 0x50, and its
+idle loop jumps on bits 0-3 to mode 1 (0x17C), 2 (0x27C), 3 (0x400) or 4 (0x44D). Each mode's
+loop clears the byte on entry and polls it to exit.
+
+- **Mode 3 (max voice):** six 16-bit phase accumulators stepped once per 80-cycle loop
+  (12 MHz / 15 / 80 = 10 kHz, hence the guide's pitch = count / 6.5536). Each voice's
+  phase high byte (a rising ramp) goes to P1 in turn, and the one volume register (RAM 0x1C,
+  table byte 10) goes to P2. The DAC is time-shared, so the analogue filter averages the six
+  ramps weighted by how long each is held: 8, 14, 12, 12, 12 and 22 cycles. Voice 6 is
+  therefore 2.75x as loud as voice 1 on real hardware. The emulator's integrating DAC gives
+  the same weights (fundamental per held cycle 256-269 for all six voices).
+- **Mode 4 (see-through):** P2 = 0x80 (the guide's half volume), then a 6-cycle (7.5 us) loop
+  copies firmware R0 (RAM 0x18) to P1. R0 is the RAM pointer a write to the command port
+  (0x82A2, "CSP address + 2") sets through the IBF interrupt, so a raw write reaches the DAC
+  about 18 cycles (~22 us) later. That matches the guide's "approximately 22 microseconds"
+  for SOUND DATA (AH=26h).
+
+`real_firmware_mode3_six_voices` and `real_firmware_mode4_see_through` in
+`crates/mindset/tests/sound.rs` check pitch, levels, latency and leaving mode 4. A DOS
+program calling AH=24h/25h (voice 6 at count 5243) and AH=26h produced an 800.0 Hz ramp and
+then a half-volume square wave.
+
 
 The board's beeper hangs on the System MCU's P2.5 (low = sounding); the FPGA core leaves it
 out. The BIOS drives it only with "Beeper On" in System Configuration (NVRAM byte 0x1D
