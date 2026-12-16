@@ -13,6 +13,9 @@
 //! In module-ID mode every read returns 0xEF. With no image mounted the
 //! slot reads 0x00 (empty).
 //!
+//! Unlike the FPGA core, which only answers for unit (LUN) 0, the
+//! controller can have a second drive as unit 1. Both BIOSes look for it.
+//!
 //! Like the FPGA core, sector transfers complete without seek or rotation
 //! delays.
 
@@ -62,6 +65,75 @@ impl HardDisk {
         }
     }
 
+    /// A blank RAM disk for drive type `t` on one BIOS's `geometry` table:
+    /// one FAT12 partition, formatted as DOS 2.11 expects, not bootable.
+    /// `None` if the table has no such type.
+    ///
+    /// The partition starts on the second track, leaves the last cylinder
+    /// free and is at most 16 MB (FAT12 with 4 KB clusters). DOS takes the
+    /// format from the boot sector only if its OEM name is "MINDSET ";
+    /// otherwise it assumes a 10 MB layout and corrupts larger disks.
+    pub fn ram(t: u8, geometry: &[(u16, u8, u8); 4]) -> Option<Self> {
+        const SPC: u32 = 8;
+        const ROOT_ENTRIES: u16 = 512;
+        const MAX_SECTORS: u32 = 32_623;
+        let &(cyls, heads, spt) = geometry.get(t as usize)?;
+        let (h, spt) = (heads as u32, spt as u32);
+        let total = cyls as u32 * h * spt;
+        let start = spt;
+        let n = (total - start - h * spt).min(MAX_SECTORS);
+        let root = ROOT_ENTRIES as u32 * 32 / SECTOR as u32;
+        // Smallest FAT that covers the clusters left beside it.
+        let fat = (1..)
+            .find(|f| {
+                let clusters = (n - 1 - 2 * f - root) / SPC;
+                ((clusters + 2) * 3).div_ceil(2) <= f * SECTOR as u32
+            })
+            .unwrap();
+
+        let mut d = vec![0u8; total as usize * SECTOR];
+        let mut put = |at: usize, b: &[u8]| d[at..at + b.len()].copy_from_slice(b);
+        // CHS as in a partition entry: head, sector + cylinder bits 9-8, cylinder.
+        let chs = |lba: u32| {
+            let (c, r) = (lba / (h * spt), lba % (h * spt));
+            [(r / spt) as u8, (r % spt + 1) as u8 | (c >> 2) as u8 & 0xC0, c as u8]
+        };
+        // Partition table: one DOS FAT12 entry, not active.
+        put(0x1BF, &chs(start));
+        put(0x1C2, &[0x01]);
+        put(0x1C3, &chs(start + n - 1));
+        put(0x1C6, &start.to_le_bytes());
+        put(0x1CA, &n.to_le_bytes());
+        put(0x1FE, &[0x55, 0xAA]);
+        // Boot sector with the BIOS parameter block.
+        let b = start as usize * SECTOR;
+        put(b, &[0xE9, 0x87, 0x00]);
+        put(b + 3, b"MINDSET ");
+        put(b + 11, &(SECTOR as u16).to_le_bytes());
+        put(b + 13, &[SPC as u8]);
+        put(b + 14, &1u16.to_le_bytes()); // reserved sectors
+        put(b + 16, &[2]); // FATs
+        put(b + 17, &ROOT_ENTRIES.to_le_bytes());
+        put(b + 19, &(n as u16).to_le_bytes());
+        put(b + 21, &[0xF8]);
+        put(b + 22, &(fat as u16).to_le_bytes());
+        put(b + 24, &(spt as u16).to_le_bytes());
+        put(b + 26, &(h as u16).to_le_bytes());
+        put(b + 28, &(start as u16).to_le_bytes());
+        put(b + 510, &[0x55, 0xAA]);
+        for k in 0..2 {
+            put(b + SECTOR * (1 + k * fat as usize), &[0xF8, 0xFF, 0xFF]);
+        }
+        // Volume label, dated 1985-01-01.
+        let r = b + SECTOR * (1 + 2 * fat as usize);
+        put(r, b"RAMDISK    \x08");
+        put(r + 24, &(5u16 << 9 | 1 << 5 | 1).to_le_bytes());
+
+        let mut hd = HardDisk::new(d, false);
+        hd.drive_type = Some(t);
+        Some(hd)
+    }
+
     /// Sectors addressable through the 21-bit SASI LBA.
     pub fn sectors(&self) -> u32 {
         ((self.data.len() / SECTOR) as u64).min(0x1F_FFFF) as u32
@@ -105,7 +177,8 @@ impl HardDisk {
 }
 
 pub struct Sasi {
-    pub disk: Option<HardDisk>,
+    /// Drives by unit number. The slot is empty without unit 0.
+    pub disks: [Option<HardDisk>; 2],
     phase: Phase,
     cdb: [u8; 6],
     cmd_idx: usize,
@@ -132,7 +205,7 @@ impl Default for Sasi {
 impl Sasi {
     pub fn new() -> Self {
         Sasi {
-            disk: None,
+            disks: [None, None],
             phase: Phase::Idle,
             cdb: [0; 6],
             cmd_idx: 0,
@@ -151,15 +224,20 @@ impl Sasi {
         }
     }
 
-    /// Controller reset (the disk stays mounted).
+    /// Controller reset (the disks stay mounted).
     pub fn reset(&mut self) {
-        let disk = self.disk.take();
+        let disks = std::mem::take(&mut self.disks);
         *self = Sasi::new();
-        self.disk = disk;
+        self.disks = disks;
     }
 
     fn active(&self) -> bool {
-        self.disk.is_some()
+        self.disks[0].is_some()
+    }
+
+    /// The drive the current command addresses.
+    fn unit(&self) -> Option<&HardDisk> {
+        self.disks.get(self.cur_lun as usize)?.as_ref()
     }
 
     /// Activity LED.
@@ -168,7 +246,7 @@ impl Sasi {
     }
 
     fn sectors(&self) -> u32 {
-        self.disk.as_ref().map_or(0, |d| d.sectors())
+        self.unit().map_or(0, |d| d.sectors())
     }
 
     fn last_idx(&self) -> usize {
@@ -194,14 +272,14 @@ impl Sasi {
     }
 
     fn load_sector(&mut self, lba: u32) {
-        let d = self.disk.as_ref().unwrap();
+        let d = self.disks[self.cur_lun as usize].as_ref().unwrap();
         let o = lba as usize * SECTOR;
         self.buf.copy_from_slice(&d.data[o..o + SECTOR]);
     }
 
     fn store_sector(&mut self, lba: u32) {
         let buf = self.buf;
-        let d = self.disk.as_mut().unwrap();
+        let d = self.disks[self.cur_lun as usize].as_mut().unwrap();
         let o = lba as usize * SECTOR;
         d.data[o..o + SECTOR].copy_from_slice(&buf);
         d.dirty = true;
@@ -230,7 +308,7 @@ impl Sasi {
         }
         match reg & 3 {
             1 => self.status_reg(),
-            2 => self.disk.as_ref().unwrap().dip(),
+            2 => self.disks[0].as_ref().unwrap().dip(),
             3 => self.data_read(),
             _ => 0xFF,
         }
@@ -246,7 +324,7 @@ impl Sasi {
         }
         match reg & 3 {
             1 => self.status_reg(),
-            2 => self.disk.as_ref().unwrap().dip(),
+            2 => self.disks[0].as_ref().unwrap().dip(),
             3 => match self.phase {
                 Phase::DataIn if self.buf_idx < SECTOR => self.buf[self.buf_idx],
                 Phase::DataIn | Phase::EccIn | Phase::Message => 0,
@@ -382,7 +460,7 @@ impl Sasi {
                 let last = if self.is_alt_track { 2 } else { 7 };
                 if self.buf_idx == last {
                     self.buf_idx = 0;
-                    if self.cur_lun != 0 {
+                    if self.unit().is_none() {
                         self.error(0x04, self.cur_lun, 0);
                     } else {
                         self.ok();
@@ -405,9 +483,10 @@ impl Sasi {
         } else {
             self.cdb[4] as u32
         };
-        let readonly = self.disk.as_ref().is_some_and(|d| d.readonly);
-        let sectors = self.sectors();
         self.cur_lun = lun;
+        let absent = self.unit().is_none();
+        let readonly = self.unit().is_some_and(|d| d.readonly);
+        let sectors = self.sectors();
         self.cur_lba = lba;
         self.rem_blks = cnt;
         self.buf_idx = 0;
@@ -418,7 +497,7 @@ impl Sasi {
         match op {
             // Test Drive Ready, Recalibrate, Drive Diagnostic
             0x00 | 0x01 | 0xE3 => {
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else {
                     self.ok()
@@ -431,7 +510,7 @@ impl Sasi {
             0x0C => self.phase = Phase::InitOut,
             // Assign Alternate Track
             0x0E => {
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else if readonly {
                     self.error(0x03, lun, lba)
@@ -442,7 +521,7 @@ impl Sasi {
             }
             // Format Drive / Track / Bad Track
             0x04 | 0x06 | 0x07 => {
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else if readonly {
                     self.error(0x03, lun, lba)
@@ -452,7 +531,7 @@ impl Sasi {
             }
             // Check Track Format, Seek
             0x05 | 0x0B => {
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else if lba >= sectors {
                     self.error(0x21, lun, lba)
@@ -463,7 +542,7 @@ impl Sasi {
             // Read, Read Long
             0x08 | 0xE5 => {
                 self.is_long = op == 0xE5;
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else if lba >= sectors {
                     self.error(0x21, lun, lba)
@@ -475,7 +554,7 @@ impl Sasi {
             // Write, Write Long
             0x0A | 0xE6 => {
                 self.is_long = op == 0xE6;
-                if lun != 0 {
+                if absent {
                     not_ready(self)
                 } else if readonly {
                     self.error(0x03, lun, lba)
@@ -527,7 +606,7 @@ mod tests {
     fn write_then_read_two_sectors() {
         let mut s = Sasi::new();
         assert_eq!(s.read(1, false), 0x00, "empty slot");
-        s.disk = Some(HardDisk::new(vec![0; 306 * 4 * 17 * 512], false));
+        s.disks[0] = Some(HardDisk::new(vec![0; 306 * 4 * 17 * 512], false));
         assert_eq!(s.read(2, false), 0x7F);
         assert_eq!(s.read(0, true), 0xEF);
 
@@ -536,7 +615,7 @@ mod tests {
             s.write(3, i as u8 ^ 0x5A, false);
         }
         assert_eq!(finish(&mut s), 0);
-        assert!(s.disk.as_ref().unwrap().dirty);
+        assert!(s.disks[0].as_ref().unwrap().dirty);
 
         cmd(&mut s, [0x08, 0, 0, 5, 2, 0]);
         for i in 0..1024 {
@@ -548,7 +627,7 @@ mod tests {
     #[test]
     fn errors_and_sense() {
         let mut s = Sasi::new();
-        s.disk = Some(HardDisk::new(vec![0; 10 * 512], true));
+        s.disks[0] = Some(HardDisk::new(vec![0; 10 * 512], true));
         cmd(&mut s, [0x08, 0, 0, 10, 1, 0]); // past the end
         assert_eq!(finish(&mut s), 0x02);
         cmd(&mut s, [0x03, 0, 0, 0, 4, 0]);
@@ -559,6 +638,58 @@ mod tests {
         assert_eq!(finish(&mut s), 0x02);
         cmd(&mut s, [0x00, 0x20, 0, 0, 0, 0]); // LUN 1
         assert_eq!(finish(&mut s), 0x02);
+    }
+
+    #[test]
+    fn second_drive_is_separate() {
+        let mut s = Sasi::new();
+        s.disks = [
+            Some(HardDisk::new(vec![0x11; 20 * 512], true)),
+            Some(HardDisk::new(vec![0x22; 10 * 512], false)),
+        ];
+        cmd(&mut s, [0x00, 0x20, 0, 0, 0, 0]);
+        assert_eq!(finish(&mut s), 0, "unit 1 ready");
+        cmd(&mut s, [0x0A, 0x20, 0, 3, 1, 0]);
+        for _ in 0..512 {
+            s.write(3, 0x77, false);
+        }
+        assert_eq!(finish(&mut s), 0, "unit 0's write protect does not apply");
+        for (unit, want) in [(0, 0x11), (0x20, 0x77)] {
+            cmd(&mut s, [0x08, unit, 0, 3, 1, 0]);
+            assert!((0..512).all(|_| s.read(3, false) == want));
+            assert_eq!(finish(&mut s), 0);
+        }
+        cmd(&mut s, [0x08, 0x20, 0, 10, 1, 0]); // past unit 1's end
+        assert_eq!(finish(&mut s), 0x02);
+        cmd(&mut s, [0x03, 0, 0, 0, 4, 0]);
+        let sense: Vec<u8> = (0..4).map(|_| s.read(3, false)).collect();
+        assert_eq!(sense, [0x21, 0x20, 0, 10]);
+        assert_eq!(finish(&mut s), 0);
+        cmd(&mut s, [0x00, 0x40, 0, 0, 0, 0]); // no unit 2
+        assert_eq!(finish(&mut s), 0x02);
+        s.reset();
+        assert!(s.disks.iter().all(|d| d.is_some()));
+    }
+
+    #[test]
+    fn ram_disk_format() {
+        for (tab, t, heads, total, n, fat) in [
+            (&CART_GEOMETRY, 0, 4, 20_808, 20_723, 8),
+            (&CART_GEOMETRY, 2, 4, 41_616, 32_623, 12),
+            (&MINDSET2_GEOMETRY, 2, 8, 41_616, 32_623, 12),
+            (&CART_GEOMETRY, 3, 8, 114_376, 32_623, 12),
+        ] {
+            let hd = HardDisk::ram(t, tab).unwrap();
+            assert_eq!((hd.drive_type(), hd.sectors()), (t, total));
+            let w = |o: usize| u16::from_le_bytes([hd.data[o], hd.data[o + 1]]);
+            assert_eq!((w(0x1C6), w(0x1CA)), (17, n));
+            let b = 17 * 512;
+            assert_eq!(&hd.data[b + 3..b + 11], b"MINDSET ");
+            assert_eq!((w(b + 19), w(b + 22), w(b + 26)), (n, fat, heads));
+            let root = b + 512 * (1 + 2 * fat as usize);
+            assert_eq!(&hd.data[root..root + 11], b"RAMDISK    ");
+        }
+        assert!(HardDisk::ram(4, &CART_GEOMETRY).is_none());
     }
 
     #[test]

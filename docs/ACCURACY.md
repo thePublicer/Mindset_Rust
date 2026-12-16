@@ -275,6 +275,20 @@ on the Mindset II with `--hd-type 0`; with type 2 the Mindset II translates CHS 
 loads DOS from the wrong sectors (LBA 142 instead of 74) and hangs. On a cold boot the
 Mindset II also waits up to 20 s for a second drive (unit 1) before its "Press any key" prompt.
 
+## Second SASI drive and the RAM disk
+
+The FPGA core answers "not ready" for every SASI unit but 0. Both BIOSes look for a unit 1 and
+retry about 30,000 commands when it is missing, so the emulator can fit one (a deliberate
+addition). The module has one set of drive-type switches, so both units share a type.
+
+`--hd-ram` puts a RAM disk there (or at unit 0 without `--hd`), laid out for the BIOS's own
+geometry table: one FAT12 partition from the second track, at most 32,623 sectors (16 MB, 4 KB
+clusters). DOS 2.11 takes the format from the boot sector only if its OEM name is `MINDSET `;
+otherwise it assumes 8-sector FATs, which fits 10 MB but corrupts a 16 MB disk (12-sector FATs).
+Checked on both machines, as `D:` beside `test_c_boot.hdv` and as `C:` with types 0 (M1001), 2
+and 3: files copied to it and back to a floppy are identical and CHKDSK finds no errors. With unit
+1 absent nothing changes.
+
 ## 80186 chip-select wait states
 
 The 80186's chip-select unit inserts 0-3 wait states (the R1:R0 field of each chip-select

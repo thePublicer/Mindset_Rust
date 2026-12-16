@@ -67,6 +67,10 @@ Machine:
                           2     612x4x17              306x8x17
                           3     841x8x17              306x12x17
                         so a disk formatted under one may not boot on the other
+  --hd-ram              Blank, formatted RAM disk on the SASI module, lost on exit:
+                        D: beside --hd (same drive type), else C: (type 0 unless
+                        --hd-type). 10 MB for types 0-1, 16 MB for 2-3. The M1001
+                        needs the Hard Disk BIOS cart, as for --hd
   --rs232 <link>        Fit the Slot 1 RS-232 module (INS8250 UART) with: none
                         (nothing plugged in), loopback (TXD->RXD, RTS->CTS,
                         DTR->DSR plug) or tcp:<port> (server on 127.0.0.1)
@@ -140,6 +144,7 @@ struct Args {
     save_disks: bool,
     hd: Option<PathBuf>,
     hd_readonly: bool,
+    hd_ram: bool,
     hd_type: Option<u8>,
     rs232: Option<String>,
     rtc: Option<String>,
@@ -180,6 +185,7 @@ fn parse_args() -> Result<Args, String> {
         save_disks: false,
         hd: None,
         hd_readonly: false,
+        hd_ram: false,
         hd_type: None,
         rs232: None,
         rtc: None,
@@ -240,6 +246,7 @@ fn parse_args() -> Result<Args, String> {
             "--save-disks" => a.save_disks = true,
             "--hd" => a.hd = Some(val("--hd")?.into()),
             "--hd-readonly" => a.hd_readonly = true,
+            "--hd-ram" => a.hd_ram = true,
             "--hd-type" => {
                 a.hd_type = Some(
                     val("--hd-type")?
@@ -530,7 +537,27 @@ fn run() -> Result<(), String> {
             hd.type_name(),
             if hd.readonly { ", read-only" } else { "" }
         );
-        m.board.sasi.disk = Some(hd);
+        m.board.sasi.disks[0] = Some(hd);
+    }
+    if args.hd_ram {
+        use mindset::sasi::{HardDisk, CART_GEOMETRY, MINDSET2_GEOMETRY};
+        let m2 = m.board.bios_64k;
+        let disks = &mut m.board.sasi.disks;
+        // The drives share the module's drive-type switches.
+        let t = match &disks[0] {
+            Some(hd) => hd.drive_type(),
+            None => args.hd_type.unwrap_or(0),
+        };
+        let table = if m2 { &MINDSET2_GEOMETRY } else { &CART_GEOMETRY };
+        let ram = HardDisk::ram(t, table)
+            .filter(|_| !(m2 && t == 1))
+            .ok_or(format!("--hd-ram: the BIOS has no drive type {t}"))?;
+        let unit = usize::from(disks[0].is_some());
+        eprintln!("{}: RAM disk (SASI type {t}), lost on exit", ["C", "D"][unit]);
+        disks[unit] = Some(ram);
+        if !m2 && m.board.carts.iter().all(|c| !c.rom_loaded) {
+            eprintln!("--hd-ram: the M1001 needs the Hard Disk BIOS cart to see it");
+        }
     }
     let mut bridge = None;
     if let Some(l) = &args.rs232 {
@@ -706,7 +733,7 @@ fn run() -> Result<(), String> {
             }
         }
     }
-    if let (Some(p), Some(hd)) = (&args.hd, &m.board.sasi.disk) {
+    if let (Some(p), Some(hd)) = (&args.hd, &m.board.sasi.disks[0]) {
         if hd.dirty {
             std::fs::write(p, &hd.data).map_err(|e| format!("{}: {e}", p.display()))?;
             eprintln!("wrote {}", p.display());

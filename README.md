@@ -22,7 +22,7 @@ follows MAME's `mindset.cpp`.
 | Mouse | Working | Verified in PC Paintbrush (cursor, tool and colour clicks, drawing) through the BIOS INT EEh mouse call; `--mouse-port a|b` picks the controller port (default B; tschak909's MOUSE.EXE reads A); click the window to capture the pointer (Ctrl+Shift+G releases; macOS, Windows and Linux/X11); capture and release play-tested in PC Paintbrush on macOS; `--mouse` for scripted runs |
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, Stereo Sound Module (`--stereo`: second CSP on the right channel, verified through the BIOS sound calls) |
-| SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it |
+| SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it; `--hd-ram` adds a formatted RAM disk (`D:` beside `--hd`, else `C:`) |
 | RS-232 | Working | Slot 1 INS8250 module (`--rs232`): BIOS detects it, DOS `AUX` sends and receives over a TCP bridge or a loopback plug |
 
 Verified headless: M1001 v1.7 and Mindset II v2.10 POST, the animated logo, MS-DOS 2.11 to
@@ -90,6 +90,12 @@ table). A 20 MB image formatted under the Hard Disk BIOS cart (type 2 = 612x4x17
 boot on the Mindset II, which reads type 2 as 306x8x17; `--hd-type 0` (306x4x17 on both)
 boots it there, with only the first 10 MB reachable. A blank
 20 MB disk: `truncate -s 21307392 c.hdv`.
+
+`--hd-ram` fits a blank, already formatted RAM disk that is lost on exit (a reset keeps it):
+`D:` beside `--hd`, or `C:` on its own, e.g. under a floppy boot. It has 10 MB with drive
+type 0 (the default on its own) and 16 MB with types 2 and 3; beside `--hd` it uses that
+disk's type. The M1001 needs the Hard Disk BIOS cart for it too. With a SASI disk fitted,
+DOS's NV-RAMDISK moves to the next drive letter.
 
 RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),
 so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);
