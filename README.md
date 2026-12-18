@@ -116,7 +116,10 @@ X display the Mindset mouse follows the pointer while it is over the window. Onl
 play-tested.
 
 Sound plays through the default output device (`--mute` to turn it off); `--wav out.wav`
-records it, headless too. `--help` lists every option. In the window, F11 is the Mindset
+records it, headless too. To compare that with a recording of a real Mindset playing the same
+music: `cargo run --release -p mindset --example sound_compare -- real.wav out.wav ab.wav`
+prints the tuning, tempo, note, loudness and tone differences and writes a listening test
+(real left, emulator right). `--help` lists every option. In the window, F11 is the Mindset
 System Configuration key and F12 its Reset key (as in the FPGA core): Alt+F11 opens the
 configuration menu, Alt+F12 is the BIOS's soft reset (hold Alt first), and Ctrl+Shift+R
 hard-resets the emulator. `--ram 384` fits the 384 KB an M1001 takes at most.

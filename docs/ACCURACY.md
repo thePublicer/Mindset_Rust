@@ -537,6 +537,38 @@ support).
 
 ## Vyper audio comparison
 
+`cargo test --release -p mindset --test sound_reference -- --nocapture` checks this: it runs
+Vyper in the emulator, finds each recording in the title music (which starts ~19.5 s after
+power-on and loops every 14.8 s) and compares them. `vyper-good-1.wav` (22 s) covers the whole
+tune, `vyper-good-2.wav` 3 s of it. Both look like analog captures of a real machine, but where
+they come from is not documented.
+
+| | 22 s recording | 3 s recording | Test limit |
+|---|---|---|---|
+| Tempo | 1.0003x | 0.9987x | 0.5% |
+| Timing error of any 2 s stretch | 1 ms | (too short) | 30 ms |
+| Tuning | -1.4 cents | -3.1 cents | 8 cents |
+| Partials found (theirs / ours) | 99% / 98% | 99% / 98% | 90% |
+| Loudness changes | 0.7 dB | 0.4 dB | 1.5 dB |
+| 125 Hz-1 kHz balance | within 2.2 dB | within 2.2 dB | 3 dB |
+| 1-2 kHz / 2-4 kHz | +1.7 / +6.0 dB | +2.9 / +5.0 dB | printed only |
+
+Deliberate faults show what it can tell: no prefetch queue (tempo 1.06x), the Sound MCU's clock
+1% slow (tuning), a stuck DAC bit (similarity) and a low-pass set far too low (balance, loudness) all
+fail. An ignored volume register or a DAC without hold-time weighting pass here, because Vyper's
+music hardly depends on them, but fail `--test sound`. Not covered by any recording: sound modes
+Vyper's music doesn't use, effects, the stereo module and the beeper.
+
+Both recordings are duller than the emulator above 1 kHz by about the same amount, so the real
+output stage may roll off earlier than the FPGA core's 3.58 kHz filter; two captures of unknown
+origin are not enough to change it.
+
+For other music, record the emulator with `--wav` and run
+`cargo run --release -p mindset --example sound_compare -- <real.wav> <emulator.wav> [ab.wav]`;
+`ab.wav` has the real machine on the left and the emulator, lined up, on the right.
+
+The first comparison, which led to the CPU timing work:
+
 Title music (no input, ~8-31 s after boot) recorded with `--wav`, against `vyper-good-2.wav`
 (3 s, 48 kHz) and the MiSTer Verilator sim's `--wav`:
 
