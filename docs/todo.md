@@ -1,74 +1,69 @@
 # TODO
 
-What is left, roughly in priority order. Port behaviour from `../Mindset_MiSTer/rtl` rather
-than guessing, and record any deliberate deviation in `ACCURACY.md`.
+What is left, most useful first within each section. Port behaviour from `../Mindset_MiSTer/rtl`
+rather than guessing, and record any deliberate deviation in `ACCURACY.md`, which has the details
+behind most of these. What already works is in the README's status table.
 
-## Done
+## Next up
 
-- [x] 80186 CPU + PCB, MCS-48/UPI-41 core, memory/I/O map, VDP, GCP, i8272A FDC, I/O trap
-- [x] M1001 v1.7 and Mindset II v2.10 POST, MS-DOS 2.11 boot, Odesta Chess copy protection
-- [x] Keyboard matrix input (typing at the DOS prompt)
-- [x] RS-232 module (Slot 1, 0x80C0): INS8250 port with loopback plug and TCP bridge;
-      DOS `AUX` verified both ways
-- [x] Audio: DACs + RTL filter chain, live output (cpal), `--wav`, stereo module, RTL sound
-      tests ported (`crates/mindset/tests/sound.rs`)
-- [x] Cartridge NVRAM (pure + 4 KB hybrid, save files), split LO/HI EPROM loading; Hard Disk
-      BIOS v1.02 installs; NV-RAMDISK formats and keeps files across runs
-- [x] Host gamepad -> joystick (gilrs); `--type` scripted keyboard input
-- [x] SASI hard disk (Slot 2): boots DOS from `C:` with the Hard Disk BIOS v1.02 cart, writes
-      persist; Mindset II BIOS detects the drive
-- [x] Joystick verified in Vyper (steering + fire, `--joy`), and play-tested on macOS with a
-      Switch Pro Controller: no phantom input, held fire registers
+- [ ] **CI (GitHub Actions)**: build, clippy and the tests that need no ROM, on macOS, Linux and
+      Windows. Only macOS is built and run regularly; the others are type-checked by hand.
+- [ ] **Golden-frame tests**: hash the screen and the instruction count after N frames of the DOS,
+      hard-disk, Chess and Vyper boots (skipped without the ROMs, like `sound_reference`). These
+      checks are done by hand now.
+- [ ] **Change floppies at runtime** in the window (mount, eject, swap), for multi-disk software.
+- [ ] **Save IMD disks**: writes to an `.imd` stay in memory and are lost on exit.
 
-## Hardware still missing
+## Needs a real Mindset
 
-- [ ] **Finer 80186 bus timing**: the prefetch model puts Vyper's music within ~1.5% of a real
-      recording; still missing are prefetch cycles delaying EU bus cycles and odd-address
-      fetches. Needs more real-hardware references to check against.
+Measurements or recordings would settle these; until then the values are fitted or typical ones.
 
-- [ ] **SASI timing**: commands complete instantly (as in the FPGA core); a real Xebec has
-      seek/rotation delays and the cart's ~24 s cold-boot drive scan.
-- [ ] **128 KB NV-RAMDISK**: DOS's NVDISKWP driver reports a 128 KB disk, but Cart 2 (like the
-      FPGA core) has a 32 KB window, so data past 32 KB would alias. Find how the real 128 KB
-      cart is addressed (banking?) and model it.
-- [ ] **Play-test mouse capture on Windows and Linux** (X11 and Wayland/XWayland); only macOS
-      has been tried (`crates/mindset-emu/src/pointer.rs`).
-- [ ] **Gamepads on Linux/Windows**: try gilrs pads there (macOS is play-tested).
+- [ ] **Output filter**: the emulator is 5-6 dB brighter than both Vyper recordings at 2-4 kHz.
+      A direct line-out recording of known origin would show whether the real filter is lower.
+- [ ] **More sound recordings**: the DOS beep, sound modes the Vyper music doesn't use, game effects,
+      the stereo module. `sound_compare` can check each one against `--wav`.
+- [ ] **Beeper pitch**: 2400 Hz is a typical buzzer, not a documented value.
+- [ ] **GCP blit time**: 4 clocks per operation is fitted to one video.
+- [ ] **`BLT` on `mindset360.imd`**: the video of it looks ~1.7x faster than the emulator, while
+      `tools/blt128.asm` matches. Time this exact build on hardware to see if the CPU or the disk's
+      version of the program is the reason.
+- [ ] **Floppy drive**: 500 ms spin-up and 15 ms head settle are standard figures.
+- [ ] **Keyboard**: confirm that the switch matrix has no diodes (the emulator ghosts by default).
+- [ ] **Divide error**: the return address INT 0 pushes on a real 80186.
+- [ ] **Interlace and fixed phase**: exact sync and line lengths, and what VDP register 5 bit 7
+      (always 1 here) really shows.
+- [ ] **Composite colours**: compare `--composite` with a capture of the real output.
 
-## Accuracy
+## Hardware accuracy
 
-- [ ] **GCP blit timing**: `GCP_CLOCKS_PER_OP` is a guess. Measure on hardware or find a
-      timing-sensitive title to calibrate against.
-- [ ] **80186 prefetch queue and wait states**: data-sheet counts assume a full queue.
-- [ ] **FDC rotational latency and head settle** (index pulse, sector position).
-- [ ] **Mid-line VDP register writes** (currently sampled once per line).
-- [ ] **DIV/IDIV divide-error return address** on a real 80186.
-- [ ] **Audio vs. real hardware**: compare the DOS BEL chime and music software against a
-      recording of a real Mindset; the analog stage after the DACs is undocumented.
+- [ ] **SASI timing**: commands finish instantly, as in the FPGA core; a real Xebec controller and
+      drive take time to seek and rotate.
+- [ ] **128 KB NV-RAMDISK**: DOS's driver expects a 128 KB cart but Cart 2 NVRAM is a 32 KB window,
+      so data past ~32 KB would alias. Find out how the real cart is addressed.
+- [ ] **Finer 80186 bus timing**: a prefetch in progress does not delay the CPU's own bus cycle, and
+      fetches from odd addresses still deliver 2 bytes.
+- [ ] **DMA during blits**: the GCP's bus hold is charged in one piece, where real hardware
+      interleaves DMA with it. It could cause a floppy overrun the real machine would not have.
+- [ ] **Mid-line VDP writes**: registers are read once per line.
 
 ## Software to test
 
-- [ ] GW-BASIC (A: = DOS, B: = `GWB1.IMD`), including `SOUND` / `PLAY`
-- [ ] `sound_editor.exe` (needs a FAT image with it on, or host-folder disk support)
-- [ ] Hard Disk BIOS `X217` (x1.27) cart with a 306x8x17 image; Mindset II booting `C:`
-      (needs an image partitioned with its 306-cylinder geometry)
-- [ ] `HFORMAT` / `FDISK` on a blank image; 10 MB and 57 MB geometries
-- [ ] Audio vs. the existing Vyper recordings (`vyper-good-*.wav`)
-- [ ] `PCPB1.IMD`
-- [ ] Lumena, 4-Point Graphics, Time Arts, Art Designer, Mindset demos
-- [ ] Stereo-aware software with `--stereo` (L/R separation)
+- [ ] GW-BASIC `SOUND` and `PLAY` (`GWB1.IMD` in drive B:; its graphics programs work)
+- [ ] `HFORMAT` / `FDISK` on a blank hard disk, and the largest drive type (3)
+- [ ] `sound_editor.exe` and `PCPB1.IMD`
+- [ ] Lumena, 4-Point Graphics, Time Arts, Art Designer
+- [ ] Stereo-aware software with `--stereo` (so far only checked through the BIOS sound calls)
 
-## Frontend
+## Window and host
 
-- [ ] Interactive window testing on macOS (keyboard layout, F-keys, focus, scaling)
-- [ ] Disk mount/eject/swap at runtime
-- [ ] Save states (the machine is deterministic, so they also make good regression fixtures)
-- [ ] Composite/NTSC colour-artifact filter (`--composite` in the MiSTer simulator)
-- [ ] Video recording with audio
+- [ ] **Linux and Windows play-test**: window, sound, mouse capture (X11 and XWayland) and gamepads.
+- [ ] **`--hd-ram` in the window**, including a reset: only tested headless.
+- [ ] Save states (the machine is deterministic, so they would also make good test fixtures)
+- [ ] Video recording with sound
+- [ ] `--help` says mouse capture is macOS and Windows only; Linux/X11 has it too.
 
-## Testing
+## Tests and docs
 
-- [ ] Golden-frame tests: hash the screen after N frames of BIOS / DOS / Chess boot
-      (skipped when ROMs are absent, like the real-firmware sound test)
-- [ ] CPU tests against the SingleStepTests 8088/80186 JSON suite
-- [ ] CI (GitHub Actions) for build, clippy, and the ROM-free tests
+- [ ] CPU tests against a public 80186 single-step suite, if one fits
+- [ ] `ACCURACY.md`: the beeper text has lost its heading, and known gap 7 still says the CPU speed is
+      checked against one recording (there are two)
