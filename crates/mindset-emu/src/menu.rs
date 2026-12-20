@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 
 use mindset::vdp::{H_VIS, V_VIS};
 
-use crate::{settings, Args};
+use crate::{serial, settings, Args};
 
 pub enum Action {
     None,
     Close,
     /// Put this image in drive A (0) or B (1); `None` ejects.
     Floppy(usize, Option<PathBuf>),
+    /// Show this picture or video through genlock; `None` for black.
+    Genlock(Option<PathBuf>),
     /// A setting that applies to the running machine changed.
     Live,
     /// Rebuild the machine with the edited settings.
@@ -43,6 +45,7 @@ enum Page {
     Display,
     Input,
     Machine,
+    Serial,
     Cart(usize),
     Files(Pick),
 }
@@ -51,6 +54,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pick {
     Floppy(usize),
+    Genlock,
     Bios,
     Hd,
     Cart(usize),
@@ -78,6 +82,9 @@ enum Item {
     HdReadonly,
     HdType,
     HdRam,
+    Cable,
+    TcpPort,
+    Baud,
     CartNvram(usize),
     Restart,
     /// File list: nothing in this slot, the parent folder, or an entry.
@@ -104,6 +111,8 @@ pub struct Menu {
     pub args: Args,
     /// The running machine's options.
     applied: Vec<String>,
+    /// Port for the RS-232 TCP server, kept while another cable is chosen.
+    tcp_port: u16,
     page: Page,
     sel: usize,
     top: usize,
@@ -122,6 +131,8 @@ pub struct Menu {
     mouse: Option<(f32, f32)>,
 }
 
+const TCP_PORT: u16 = 2323;
+
 /// Rows that fit on the panel.
 const ROWS: usize = 16;
 const ROW_H: usize = 20;
@@ -136,7 +147,8 @@ impl Menu {
         Menu {
             open: false,
             args: args.clone(),
-            applied: settings::machine_options(args),
+            applied: hardware(args),
+            tcp_port: serial::port(args).unwrap_or(TCP_PORT),
             page: Page::Main,
             sel: 0,
             top: 0,
@@ -167,6 +179,7 @@ impl Menu {
         self.show();
         self.waiting = !running;
         self.args = wanted;
+        self.tcp_port = serial::port(&self.args).unwrap_or(TCP_PORT);
         if !running && self.args.bios.is_none() && self.args.rom_dir.is_none() {
             self.back.push((Page::Main, 1));
             self.go(Page::Files(Pick::Bios), 0);
@@ -204,12 +217,18 @@ impl Menu {
 
     /// The machine now runs with the edited options.
     pub fn restarted(&mut self) {
-        self.applied = settings::machine_options(&self.args);
+        self.applied = hardware(&self.args);
         self.waiting = false;
     }
 
+    /// The cable couldn't be changed: show the one that is in.
+    pub fn keep_cable(&mut self, args: &Args) {
+        self.args.rs232 = args.rs232.clone();
+        self.tcp_port = serial::port(args).unwrap_or(self.tcp_port);
+    }
+
     fn pending(&self) -> bool {
-        settings::machine_options(&self.args) != self.applied
+        hardware(&self.args) != self.applied
     }
 
     fn go(&mut self, page: Page, sel: usize) {
@@ -295,6 +314,15 @@ impl Menu {
                     },
                     Item::Beeper,
                 ),
+                row(
+                    "Genlock picture or video",
+                    match a.genlock.as_deref() {
+                        None => "(none)".into(),
+                        Some("-") => "standard input".into(),
+                        Some(g) => name_of(Path::new(g)),
+                    },
+                    Item::Open(Page::Files(Pick::Genlock)),
+                ),
             ],
             Page::Input => vec![
                 row(
@@ -358,9 +386,19 @@ impl Menu {
                         Item::HdType,
                     ),
                     row("RAM disk", onoff(a.hd_ram), Item::HdRam),
+                    row("RS-232 module", self.cable(), Item::Open(Page::Serial)),
                     row("Cartridge 1", cart(0), Item::Open(Page::Cart(0))),
                     row("Cartridge 2", cart(1), Item::Open(Page::Cart(1))),
                 ]
+            }
+            Page::Serial => {
+                let mut v = vec![row("Connected to", self.cable(), Item::Cable)];
+                if serial::port(a).is_some() {
+                    v.push(row("TCP port", self.tcp_port.to_string(), Item::TcpPort));
+                    let baud = format!("{} baud", a.rs232_baud);
+                    v.push(row("Speed of the TCP end", baud, Item::Baud));
+                }
+                v
             }
             Page::Cart(i) => {
                 let c = &a.cart[i];
@@ -428,7 +466,7 @@ impl Menu {
             );
             v.insert(0, row("Start the Mindset", String::new(), Item::Restart));
         }
-        if matches!(self.page, Page::Machine | Page::Cart(_)) && self.pending() {
+        if matches!(self.page, Page::Machine | Page::Serial | Page::Cart(_)) && self.pending() {
             v.push(row(
                 "Restart with these settings",
                 String::new(),
@@ -436,6 +474,16 @@ impl Menu {
             ));
         }
         v
+    }
+
+    /// What the RS-232 module is connected to, in words.
+    fn cable(&self) -> String {
+        match self.args.rs232.as_deref() {
+            None => "not fitted".into(),
+            Some("none") => "nothing".into(),
+            Some("loopback") => "loopback plug".into(),
+            Some(_) => format!("TCP port {}", self.tcp_port),
+        }
     }
 
     pub fn key(&mut self, k: Key) -> Action {
@@ -602,6 +650,25 @@ impl Menu {
                 }
                 false
             }
+            Item::Cable => {
+                let tcp = format!("tcp:{}", self.tcp_port);
+                let all = [None, Some("none"), Some("loopback"), Some(tcp.as_str())];
+                a.rs232 = step_at(&all, a.rs232.as_deref(), dir, wrap).map(String::from);
+                true
+            }
+            Item::TcpPort => {
+                // Not the ports below 1024, which need an administrator.
+                let p = i32::from(self.tcp_port) + dir;
+                self.tcp_port = p.clamp(1024, 65535) as u16;
+                a.rs232 = Some(format!("tcp:{}", self.tcp_port));
+                true
+            }
+            Item::Baud => {
+                // The BIOS's own divisor gives exactly 9375.
+                const B: [u32; 9] = [300, 600, 1200, 2400, 4800, 9375, 9600, 19200, 38400];
+                a.rs232_baud = step(&B, a.rs232_baud, dir, wrap);
+                true
+            }
             Item::CartNvram(i) => {
                 let c = &mut a.cart[i];
                 c.nvram = !c.nvram;
@@ -617,6 +684,12 @@ impl Menu {
             }
             _ => return Action::None,
         };
+        if matches!(item, Item::Cable | Item::TcpPort) && serial::port(&self.args).is_some() {
+            self.message = format!("Connect a terminal to 127.0.0.1, port {}.", self.tcp_port);
+        }
+        if item == Item::Cable && self.pending() {
+            self.message = "The module is fitted or removed at the restart.".into();
+        }
         if live {
             Action::Live
         } else {
@@ -634,6 +707,7 @@ impl Menu {
         let a = &mut self.args;
         match pick {
             Pick::Floppy(i) => return Action::Floppy(i, path),
+            Pick::Genlock => return Action::Genlock(path),
             Pick::Bios => {
                 a.bios = path;
                 a.rom_dir = None;
@@ -672,6 +746,7 @@ impl Menu {
         };
         let cur = match pick {
             Pick::Floppy(i) => a.floppy[i].clone(),
+            Pick::Genlock => a.genlock.as_ref().filter(|g| *g != "-").map(PathBuf::from),
             Pick::Bios => a.bios.clone().or(a.rom_dir.clone()),
             Pick::Hd => a.hd.clone(),
             Pick::Cart(i) => cart(i),
@@ -719,6 +794,7 @@ impl Menu {
     fn list(&mut self, dir: PathBuf, pick: Pick) {
         let ext: &[&str] = match pick {
             Pick::Floppy(_) => &["imd", "img", "ima", "dsk"],
+            Pick::Genlock => &["png", "rgb", "rgb24", "raw"],
             Pick::Hd => &["hdv", "img", "hda", "dsk"],
             _ => &["rom", "bin"],
         };
@@ -808,6 +884,7 @@ impl Menu {
             Page::Display => "Display and sound".into(),
             Page::Input => "Keyboard and mouse".into(),
             Page::Machine => "Machine".into(),
+            Page::Serial => "RS-232 module".into(),
             Page::Cart(i) => format!("Cartridge {}", i + 1),
             Page::Files(_) => self.dir.to_string_lossy().into_owned(),
         };
@@ -860,6 +937,9 @@ impl Menu {
             Page::Files(Pick::Bios) if self.waiting => {
                 "Choose the system ROM (boot.rom). Enter: choose"
             }
+            Page::Files(Pick::Genlock) if !self.all_files => {
+                "PNG or 752x480 RGB24 video. Enter: choose  Tab: all"
+            }
             Page::Files(_) if self.all_files => "Enter: choose  Tab: known types only  Esc: back",
             Page::Files(_) => "Enter: choose  Tab: show all files  Esc: back",
             Page::Display => "Left/Right: change  Esc: back. Machine is running.",
@@ -867,6 +947,16 @@ impl Menu {
         };
         text(px, x0, y + 22, &head(hint, COLS), HINT);
     }
+}
+
+/// What needs a restart to change: the BIOS looks for the RS-232 module
+/// at power-on, but not for what is plugged into it.
+fn hardware(a: &Args) -> Vec<String> {
+    let mut v = settings::machine_options(a);
+    if a.rs232.is_some() {
+        v.push("--rs232".into());
+    }
+    v
 }
 
 fn name_of(p: &Path) -> String {
@@ -879,6 +969,13 @@ fn name_of(p: &Path) -> String {
         .file_name()
         .map_or(first.into(), |n| n.to_string_lossy());
     format!("{n}{more}")
+}
+
+/// As `step`, for values without an order.
+fn step_at<T: Copy + PartialEq>(all: &[T], cur: T, dir: i32, wrap: bool) -> T {
+    let at = all.iter().position(|v| *v == cur).unwrap_or(0);
+    let order: Vec<usize> = (0..all.len()).collect();
+    all[step(&order, at, dir, wrap)]
 }
 
 /// The neighbour of `cur` in `all` (the nearest end if it isn't listed).
@@ -1049,6 +1146,39 @@ mod tests {
     }
 
     #[test]
+    fn rs232_cable_is_live_and_the_module_is_not() {
+        let mut m = menu(&[]);
+        m.go(Page::Serial, 0);
+        assert_eq!(value(&m, "Connected to"), "not fitted");
+        m.key(Key::Right);
+        assert_eq!(m.args.rs232.as_deref(), Some("none"));
+        assert!(m.rows().iter().any(|r| r.item == Item::Restart));
+        m.key(Key::Left);
+        assert!(!m.pending());
+        m.key(Key::Right);
+        m.restarted();
+        // Fitted: the rest needs no restart.
+        m.key(Key::Right);
+        assert!(matches!(m.key(Key::Right), Action::Live));
+        assert_eq!(m.args.rs232.as_deref(), Some("tcp:2323"));
+        go(&mut m, "TCP port");
+        assert!(matches!(m.key(Key::Right), Action::Live));
+        assert_eq!(m.args.rs232.as_deref(), Some("tcp:2324"));
+        go(&mut m, "Speed");
+        m.key(Key::Left);
+        assert_eq!(m.args.rs232_baud, 9375);
+        assert!(!m.pending());
+        // The port is remembered while another cable is in.
+        go(&mut m, "Connected");
+        m.key(Key::Left);
+        assert_eq!(m.rows().len(), 1);
+        m.key(Key::Right);
+        assert_eq!(value(&m, "TCP port"), "2324");
+        m.key(Key::Enter);
+        assert!(m.args.rs232.is_none() && m.pending());
+    }
+
+    #[test]
     fn file_list_filters_and_chooses() {
         let dir = std::env::temp_dir().join(format!("mindset-menu-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -1131,12 +1261,15 @@ mod tests {
             "--cart1-lo",
             "/c/Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin",
             "--hd-ram",
+            "--rs232",
+            "tcp:2323",
         ]);
         let pages = [
             Page::Main,
             Page::Display,
             Page::Input,
             Page::Machine,
+            Page::Serial,
             Page::Cart(0),
             Page::Files(Pick::Bios),
         ];

@@ -59,7 +59,6 @@ Measurements or recordings would settle these; until then the values are fitted 
 - [ ] **`--hd-ram` in the window**, including a reset: only tested headless.
 - [ ] Save states (the machine is deterministic, so they would also make good test fixtures)
 - [ ] Video recording with sound
-- [ ] Settings menu: RS-232 and genlock.
 - [ ] Packages: sign and notarize the macOS app (needs an Apple developer account), sign the Windows
       program; try the Windows and Linux packages by hand.
 

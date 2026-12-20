@@ -13,6 +13,8 @@ use mindset::Machine;
 use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 use crate::menu::{Action, Key as MenuKey, Menu};
+use crate::serial::TcpBridge;
+use crate::videoin::VideoIn;
 use crate::Args;
 
 fn map_key(k: HK) -> Option<Key> {
@@ -375,12 +377,39 @@ fn change_floppy(
     Ok(())
 }
 
+/// Change what is plugged into the RS-232 module, if one is fitted and stays.
+fn change_cable(
+    m: &mut Machine,
+    args: &mut Args,
+    menu: &mut Menu,
+    bridge: &mut Option<TcpBridge>,
+) -> Result<(), String> {
+    let new = &menu.args;
+    let same = new.rs232 == args.rs232 && new.rs232_baud == args.rs232_baud;
+    if same || new.rs232.is_none() || !m.board.rs232.enabled {
+        return Ok(());
+    }
+    if let Err(e) = TcpBridge::update(bridge, new) {
+        menu.keep_cable(args);
+        return Err(e);
+    }
+    args.rs232 = new.rs232.clone();
+    args.rs232_baud = new.rs232_baud;
+    crate::serial::plug(&mut m.board.rs232, args)
+}
+
 /// Swap in a machine built from the menu's settings. Floppies stay in their
 /// drives; on an error the old machine keeps running.
-fn restart(m: &mut Machine, args: &mut Args, menu: &mut Menu) -> Result<(), String> {
+fn restart(
+    m: &mut Machine,
+    args: &mut Args,
+    menu: &mut Menu,
+    bridge: &mut Option<TcpBridge>,
+) -> Result<(), String> {
     // The new machine reads the same hard disk and NVRAM files.
     crate::save_machine(args, m)?;
     let mut new = crate::build(&menu.args)?;
+    TcpBridge::update(bridge, &menu.args)?;
     new.board.audio.set_rate(m.board.audio.rate());
     new.board.fdc.drives = std::mem::take(&mut m.board.fdc.drives);
     if menu.args.nvram.is_none() {
@@ -403,6 +432,7 @@ fn restart(m: &mut Machine, args: &mut Args, menu: &mut Menu) -> Result<(), Stri
     *m = new;
     // The drives hold what they held, whatever was asked for at startup.
     menu.args.floppy = args.floppy.clone();
+    menu.args.genlock = args.genlock.clone();
     *args = menu.args.clone();
     menu.restarted();
     Ok(())
@@ -425,8 +455,8 @@ pub fn run(
     args: &mut Args,
     wanted: Args,
     problem: Option<String>,
-    mut bridge: Option<&mut crate::serial::TcpBridge>,
-    video_in: Option<&mut crate::videoin::VideoIn>,
+    bridge: &mut Option<TcpBridge>,
+    video_in: Option<VideoIn>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
@@ -473,12 +503,14 @@ pub fn run(
         menu.show();
     }
     let paused = AtomicBool::new(menu.pauses());
+    // A genlock source chosen in the menu, on its way to the machine's thread.
+    let new_video: Mutex<Option<Option<VideoIn>>> = Mutex::new(None);
     let mut shown = vec![0u32; H_VIS * V_VIS];
     let mut overlay = shown.clone();
     std::thread::scope(|sc| -> Result<(), String> {
         let emu = sc.spawn(|| {
             let r = emulate(
-                &shared, &frame_no, &stop, &paused, frames, sink, video_in, wav,
+                &shared, &frame_no, &stop, &paused, frames, sink, video_in, &new_video, wav,
             );
             done.store(true, Ordering::Release);
             r
@@ -581,6 +613,19 @@ pub fn run(
                             }
                             r
                         }
+                        Action::Genlock(p) => {
+                            let spec = p.map(|p| p.to_string_lossy().into_owned());
+                            let v = spec.as_deref().map(VideoIn::open).transpose();
+                            v.map(|v| {
+                                *new_video.lock().unwrap() = Some(v);
+                                args.genlock = spec.clone();
+                                menu.args.genlock = spec;
+                                menu.leave();
+                                if args.genlock.is_some() {
+                                    menu.say("Shown when a program turns genlock on.");
+                                }
+                            })
+                        }
                         Action::Live => {
                             let e = &menu.args;
                             if e.scale != args.scale {
@@ -601,11 +646,11 @@ pub fn run(
                             if let Some(s) = sound {
                                 s.set_volume(e.volume);
                             }
-                            Ok(())
+                            change_cable(m, args, &mut menu, bridge)
                         }
                         Action::Restart => {
                             let first = args.bios.is_none() && args.rom_dir.is_none();
-                            let r = restart(m, args, &mut menu);
+                            let r = restart(m, args, &mut menu, bridge);
                             if r.is_ok() {
                                 // The first ROM: start with it from now on.
                                 if first && args.saved_start && !args.settings.exists() {
@@ -694,7 +739,7 @@ pub fn run(
                     }
                     m.board.keys.joystick = j;
                 }
-                if let Some(b) = &mut bridge {
+                if let Some(b) = bridge.as_mut() {
                     b.pump(&mut m.board.rs232);
                 }
                 let n = frame_no.load(Ordering::Acquire);
@@ -747,7 +792,8 @@ fn emulate(
     paused: &AtomicBool,
     frames: Option<u64>,
     sink: Sink,
-    mut video_in: Option<&mut crate::videoin::VideoIn>,
+    mut video_in: Option<VideoIn>,
+    new_video: &Mutex<Option<Option<VideoIn>>>,
     wav: &mut Option<crate::wav::WavWriter>,
 ) -> Result<(), String> {
     #[cfg(not(feature = "audio"))]
@@ -768,12 +814,19 @@ fn emulate(
             continue;
         }
         let samples = {
+            let changed = new_video.lock().unwrap().take();
+            if let Some(v) = changed {
+                video_in = v;
+                if video_in.is_none() {
+                    shared.lock().unwrap().board.vdp.ext_video = None;
+                }
+            }
             // A stream (stdin) may block: read it before taking the lock.
-            if let Some(v) = video_in.as_deref_mut() {
+            if let Some(v) = video_in.as_mut() {
                 v.next();
             }
             let mut m = shared.lock().unwrap();
-            if let Some(v) = video_in.as_deref() {
+            if let Some(v) = video_in.as_ref() {
                 v.store(&mut m);
             }
             m.run_frame();
@@ -885,6 +938,51 @@ mod tests {
     }
 
     #[test]
+    fn rs232_changes_open_and_close_the_port() {
+        use std::net::{TcpListener, TcpStream};
+        let dir = folder("serial");
+        let free = || {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (mut args, mut m, mut menu) = setup(&dir, &[]);
+        let mut bridge = None;
+        // No module yet: nothing happens before the restart.
+        menu.args.rs232 = Some("none".into());
+        change_cable(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
+        assert!(args.rs232.is_none() && !m.board.rs232.enabled);
+        restart(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
+        assert!(m.board.rs232.enabled && bridge.is_none());
+
+        let port = free();
+        menu.args.rs232 = Some(format!("tcp:{port}"));
+        change_cable(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
+        let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let t = Instant::now();
+        while !m.board.rs232.connected && t.elapsed() < Duration::from_secs(5) {
+            bridge.as_mut().unwrap().pump(&mut m.board.rs232);
+        }
+        assert!(m.board.rs232.connected);
+
+        // A port in use: the cable stays as it was.
+        let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let t = taken.local_addr().unwrap().port();
+        menu.args.rs232 = Some(format!("tcp:{t}"));
+        assert!(change_cable(&mut m, &mut args, &mut menu, &mut bridge).is_err());
+        assert_eq!(menu.args.rs232, Some(format!("tcp:{port}")));
+        assert!(m.board.rs232.connected);
+
+        // The client stays over a restart, and goes with the module.
+        restart(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
+        bridge.as_mut().unwrap().pump(&mut m.board.rs232);
+        assert!(m.board.rs232.connected);
+        menu.args.rs232 = None;
+        restart(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
+        assert!(bridge.is_none() && !m.board.rs232.enabled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn restart_keeps_disks_and_survives_errors() {
         let dir = folder("restart");
         let (hd, fl) = (dir.join("c.hdv"), dir.join("a.img"));
@@ -903,14 +1001,14 @@ mod tests {
         // Half a cartridge: refused, and the old machine is still there.
         menu.args.cart[0].lo = Some(dir.join("boot.rom"));
         menu.args.stereo = true;
-        assert!(restart(&mut m, &mut args, &mut menu).is_err());
+        assert!(restart(&mut m, &mut args, &mut menu, &mut None).is_err());
         assert!(m.board.fdc.drives[0].is_some() && !m.board.stereo_en && !args.stereo);
         // Nothing written to the hard disk is lost either way.
         assert_eq!(std::fs::read(&hd).unwrap()[7], 0x55);
 
         menu.args.cart[0].lo = None;
         menu.args.ram_kb = Some(384);
-        restart(&mut m, &mut args, &mut menu).unwrap();
+        restart(&mut m, &mut args, &mut menu, &mut None).unwrap();
         assert!(m.board.stereo_en && args.stereo);
         assert_eq!(m.board.ram_top, 384 * 1024);
         assert_eq!(m.board.audio.rate(), 44_100);

@@ -633,21 +633,9 @@ fn build(args: &Args) -> Result<Machine, String> {
             eprintln!("--hd-ram: the M1001 needs the Hard Disk BIOS cart to see it");
         }
     }
-    if let Some(l) = &args.rs232 {
-        use mindset::rs232::Link;
-        let u = &mut m.board.rs232;
-        u.enabled = true;
-        u.set_host_baud(args.rs232_baud);
-        u.link = match l.as_str() {
-            "none" => Link::None,
-            "loopback" => Link::Loopback,
-            t if t.starts_with("tcp:") => Link::Host,
-            t => {
-                return Err(format!(
-                    "--rs232 {t}: expected none, loopback or tcp:<port>"
-                ))
-            }
-        };
+    if args.rs232.is_some() {
+        m.board.rs232.enabled = true;
+        serial::plug(&mut m.board.rs232, args)?;
     }
     m.board.vdp.composite = args.composite;
     eprintln!(
@@ -759,17 +747,29 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    // A saved setting that can't be used now (the port is taken, the file is
+    // gone) is left out and shown in the window.
     let mut bridge = None;
-    if let Some(t) = args.rs232.as_deref().and_then(|l| l.strip_prefix("tcp:")) {
-        let port: u16 = t.parse().map_err(|_| format!("--rs232 tcp:{t}: bad port"))?;
-        bridge = Some(
-            serial::TcpBridge::open(port, args.rs232_log)
-                .map_err(|e| format!("--rs232 tcp:{t}: {e}"))?,
-        );
-        eprintln!(
-            "RS-232: listening on 127.0.0.1:{port} ({} baud 8N1)",
-            args.rs232_baud
-        );
+    if let Err(e) = serial::TcpBridge::update(&mut bridge, &args) {
+        if !saved_start || args.headless {
+            return Err(e);
+        }
+        eprintln!("{e}");
+        args.rs232 = Some("none".into());
+        serial::plug(&mut m.board.rs232, &args)?;
+        problem.get_or_insert(e);
+    }
+    let mut video_in = None;
+    if let Some(spec) = args.genlock.clone() {
+        match videoin::VideoIn::open(&spec) {
+            Ok(v) => video_in = Some(v),
+            Err(e) if saved_start && !args.headless => {
+                eprintln!("{e}");
+                args.genlock = None;
+                problem.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // Audio: the host device sets the sample rate; otherwise 48 kHz for
@@ -796,11 +796,6 @@ fn run() -> Result<(), String> {
         Some(p) => {
             Some(wav::WavWriter::create(p, rate).map_err(|e| format!("{}: {e}", p.display()))?)
         }
-        None => None,
-    };
-
-    let mut video_in = match &args.genlock {
-        Some(spec) => Some(videoin::VideoIn::open(spec)?),
         None => None,
     };
 
@@ -847,8 +842,8 @@ fn run() -> Result<(), String> {
             &mut args,
             wanted,
             problem,
-            bridge.as_mut(),
-            video_in.as_mut(),
+            &mut bridge,
+            video_in,
             #[cfg(feature = "audio")]
             sound.as_ref(),
             &mut wav,

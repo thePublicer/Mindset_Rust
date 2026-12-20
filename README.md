@@ -61,8 +61,10 @@ ROMs are not included (see `roms/README.md`).
 
 In the window, right-click or press Ctrl+Shift+M for the settings menu (use the keys while the
 Mindset has the mouse). It pauses the machine and changes floppies, window size, RGB or composite
-picture, volume, mouse port and ghost keys at once; the system ROM, memory, stereo module, hard
-disk, RAM disk and cartridges take effect with "Restart with these settings". Arrow keys, Enter
+picture, volume, genlock picture or video, mouse port and ghost keys at once; the system ROM,
+memory, stereo module, hard disk, RAM disk, RS-232 module and cartridges take effect with "Restart
+with these settings". With the RS-232 module fitted, its cable (nothing, loopback plug or a TCP
+port), port number and speed change at once. Arrow keys, Enter
 and Esc or the mouse work it; in a file list, a letter jumps to a name and Tab shows all files.
 Changed raw floppy images are only written with "Save changes to floppy images" on
 (`--save-disks`); otherwise the menu asks before it drops changes. "Save settings" stores it all,
