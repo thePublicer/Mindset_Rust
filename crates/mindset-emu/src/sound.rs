@@ -3,6 +3,7 @@
 //! speed is locked to the sound card's clock and the queue never drifts.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -10,6 +11,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 pub struct SoundOut {
     _stream: cpal::Stream,
     queue: Arc<Mutex<VecDeque<[f32; 2]>>>,
+    /// Percent.
+    volume: Arc<AtomicU32>,
     pub rate: u32,
 }
 
@@ -30,11 +33,14 @@ impl SoundOut {
         let channels = cfg.channels() as usize;
         let queue = Arc::new(Mutex::new(VecDeque::<[f32; 2]>::new()));
         let q = queue.clone();
+        let volume = Arc::new(AtomicU32::new(100));
+        let vol = volume.clone();
         let mut last = [0.0f32; 2];
         let stream = dev
             .build_output_stream(
                 &cfg.into(),
                 move |out: &mut [f32], _| {
+                    let v = vol.load(Ordering::Relaxed) as f32 / 100.0;
                     let mut q = q.lock().unwrap();
                     for frame in out.chunks_mut(channels) {
                         // On underrun hold the last value (no click).
@@ -42,7 +48,7 @@ impl SoundOut {
                             last = s;
                         }
                         for (i, o) in frame.iter_mut().enumerate() {
-                            *o = last[i.min(1)];
+                            *o = last[i.min(1)] * v;
                         }
                     }
                 },
@@ -54,8 +60,14 @@ impl SoundOut {
         Ok(SoundOut {
             _stream: stream,
             queue,
+            volume,
             rate,
         })
+    }
+
+    /// Set the volume in percent.
+    pub fn set_volume(&self, percent: u32) {
+        self.volume.store(percent, Ordering::Relaxed);
     }
 
     /// A handle to the queue that can move to the emulation thread (the

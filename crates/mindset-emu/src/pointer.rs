@@ -23,6 +23,7 @@ mod imp {
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
         fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+        fn CGEventSourceCounterForEventType(state: i32, event: u32) -> u32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -52,6 +53,14 @@ mod imp {
             // A warp otherwise freezes pointer events for ~0.25 s.
             CGAssociateMouseAndMouseCursorPosition(1);
         }
+    }
+
+    /// Left and right button presses so far, anywhere in the session.
+    /// minifb drains all events at once, so it misses a press and release
+    /// between two polls (a quick trackpad tap); the counter does not.
+    pub fn presses() -> Option<[u32; 2]> {
+        // kCGEventSourceStateCombinedSessionState, kCGEventLeft/RightMouseDown
+        Some([1, 3].map(|e| unsafe { CGEventSourceCounterForEventType(0, e) }))
     }
 
     /// Whether this application is the active (frontmost) one.
@@ -199,6 +208,39 @@ pub fn warp(x: f64, y: f64) {
 /// Whether the emulator window (or app) has the input focus.
 pub fn focused(win: &mut minifb::Window) -> bool {
     imp::focused(win)
+}
+
+/// Finds new button presses, also ones too short for minifb to show (where
+/// the system counts presses: macOS).
+pub struct Presses {
+    down: [bool; 2],
+    #[cfg(target_os = "macos")]
+    count: Option<[u32; 2]>,
+}
+
+impl Presses {
+    pub fn new() -> Self {
+        Presses {
+            down: [false; 2],
+            #[cfg(target_os = "macos")]
+            count: imp::presses(),
+        }
+    }
+
+    /// Left and right presses since the last call, given the buttons that
+    /// are down now.
+    pub fn poll(&mut self, win: &mut minifb::Window, down: [bool; 2]) -> [bool; 2] {
+        let was = std::mem::replace(&mut self.down, down);
+        #[cfg(target_os = "macos")]
+        if let (Some(now), Some(old)) = (imp::presses(), self.count) {
+            self.count = Some(now);
+            // The counter covers every app, so only while ours is in front.
+            let ours = focused(win);
+            return [ours && now[0] != old[0], ours && now[1] != old[1]];
+        }
+        let _ = win;
+        [down[0] && !was[0], down[1] && !was[1]]
+    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,6 @@ behind most of these. What already works is in the README's status table.
 - [ ] **Golden-frame tests**: hash the screen and the instruction count after N frames of the DOS,
       hard-disk, Chess and Vyper boots (skipped without the ROMs, like `sound_reference`). These
       checks are done by hand now.
-- [ ] **Change floppies at runtime** in the window (mount, eject, swap), for multi-disk software.
 - [ ] **Save IMD disks**: writes to an `.imd` stay in memory and are lost on exit.
 
 ## Needs a real Mindset
@@ -60,7 +59,8 @@ Measurements or recordings would settle these; until then the values are fitted 
 - [ ] **`--hd-ram` in the window**, including a reset: only tested headless.
 - [ ] Save states (the machine is deterministic, so they would also make good test fixtures)
 - [ ] Video recording with sound
-- [ ] `--help` says mouse capture is macOS and Windows only; Linux/X11 has it too.
+- [ ] Settings menu: RS-232 and genlock, and choosing a system ROM when none is set yet (the first
+      start needs `--bios`)
 
 ## Tests and docs
 

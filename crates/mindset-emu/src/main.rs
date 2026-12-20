@@ -1,19 +1,24 @@
 //! `mindset` — command-line / windowed frontend.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use chrono::{Datelike, Local, NaiveDateTime, Timelike};
 use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
+use mindset::fdc::Disk;
 use mindset::{Config, Machine, Model, RomSet, Rtc};
 
 #[cfg(feature = "gamepad")]
 mod gamepad;
 #[cfg(feature = "window")]
+mod menu;
+#[cfg(feature = "window")]
 mod pointer;
 mod serial;
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+mod settings;
 #[cfg(feature = "audio")]
 mod sound;
 mod videoin;
@@ -23,6 +28,12 @@ mod window;
 
 const USAGE: &str = "\
 Usage: mindset [OPTIONS]
+
+Without options, mindset starts with the settings saved from the window's menu
+(Ctrl+Shift+M, or right-click while the mouse is not captured).
+
+  --settings <file>     Start from this settings file (the menu saves to it);
+                        options after it override or add to it
 
 ROMs (one of):
   --bios <boot.rom>     MiSTer-style 38 KB (M1001) or 70 KB (Mindset II) boot.rom
@@ -85,7 +96,9 @@ Run mode:
   --scale <n>           Window scale (default 1)
   --joy <frame>:<keys>  Set the joystick from that frame on: any of U D L R 1 2
                         (empty = centred); headless, repeatable
+  --menu                Open the settings menu at startup
   --mute                No host audio output
+  --volume <0-100>      Host volume in percent (default 100; --wav is unaffected)
   --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
                         It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
@@ -114,13 +127,17 @@ Debug:
                         key making a rectangle with two held ones ghosts the
                         fourth, and the keyboard firmware ignores it)
   --mouse-grab          Capture the mouse pointer at startup (window; otherwise click
-                        the window to capture it, Ctrl+Shift+G to release; macOS and
-                        Windows, elsewhere the pointer is followed while over the window)
+                        the window to capture it, Ctrl+Shift+G to release; without an
+                        X display on Linux the pointer is followed while over the
+                        window)
+  --menu-keys <keys>    Play keys in the window, 0.1 s each: m (open or close the
+                        menu), u d l r (arrows), e (Enter), b (back), t (Tab),
+                        . (wait 1 s)
   --pad-log             Print every gamepad -> joystick change (window)
   --rs232-log           Print bytes passing through the RS-232 TCP bridge
 ";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CartArgs {
     rom: Option<PathBuf>,
     lo: Option<PathBuf>,
@@ -133,6 +150,7 @@ fn slot(opt: &str) -> usize {
     usize::from(opt.starts_with("--cart2"))
 }
 
+#[derive(Clone)]
 struct Args {
     bios: Option<PathBuf>,
     rom_dir: Option<PathBuf>,
@@ -164,6 +182,9 @@ struct Args {
     joy: Vec<(u64, u8)>,
     mouse: Vec<(u64, MouseIn)>,
     mute: bool,
+    volume: u32,
+    /// Where the menu saves the settings.
+    settings: PathBuf,
     wav: Option<PathBuf>,
     trace: bool,
     trace_from: Option<u64>,
@@ -171,9 +192,31 @@ struct Args {
     gcp_log: bool,
     pad_log: bool,
     mouse_grab: bool,
+    menu: bool,
+    menu_keys: String,
 }
 
-fn parse_args() -> Result<Args, String> {
+/// The command line, with the settings file (if one applies) put first.
+fn command_line() -> Result<Vec<String>, String> {
+    let mut v: Vec<String> = std::env::args().skip(1).collect();
+    let file = match v.iter().position(|a| a == "--settings") {
+        Some(i) if i + 1 < v.len() => PathBuf::from(&v[i + 1]),
+        None if v.is_empty() => settings::default_path(),
+        _ => return Ok(v),
+    };
+    match std::fs::read_to_string(&file) {
+        Ok(t) => {
+            eprintln!("Settings: {}", file.display());
+            v.splice(0..0, settings::parse(&t));
+            Ok(v)
+        }
+        // Not saved yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(v),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         bios: None,
         rom_dir: None,
@@ -205,6 +248,8 @@ fn parse_args() -> Result<Args, String> {
         joy: Vec::new(),
         mouse: Vec::new(),
         mute: false,
+        volume: 100,
+        settings: settings::default_path(),
         wav: None,
         trace: false,
         trace_from: None,
@@ -212,8 +257,10 @@ fn parse_args() -> Result<Args, String> {
         gcp_log: false,
         pad_log: false,
         mouse_grab: false,
+        menu: false,
+        menu_keys: String::new(),
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -320,6 +367,14 @@ fn parse_args() -> Result<Args, String> {
                 a.joy.push((f, bits));
             }
             "--mute" => a.mute = true,
+            "--volume" => {
+                a.volume = val("--volume")?
+                    .parse()
+                    .ok()
+                    .filter(|v| *v <= 100)
+                    .ok_or("--volume: expected 0-100")?
+            }
+            "--settings" => a.settings = val("--settings")?.into(),
             "--beeper-hz" => {
                 a.beeper_hz = val("--beeper-hz")?
                     .parse()
@@ -340,6 +395,13 @@ fn parse_args() -> Result<Args, String> {
             "--gcp-log" => a.gcp_log = true,
             "--pad-log" => a.pad_log = true,
             "--mouse-grab" => a.mouse_grab = true,
+            "--menu" => a.menu = true,
+            "--menu-keys" => {
+                a.menu_keys = val("--menu-keys")?;
+                if let Some(c) = a.menu_keys.chars().find(|c| !"mudlrebt.".contains(*c)) {
+                    return Err(format!("--menu-keys: unknown '{c}' (use m u d l r e b t .)"));
+                }
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -348,7 +410,10 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     if a.bios.is_none() && a.rom_dir.is_none() {
-        return Err(format!("no ROMs given\n\n{USAGE}"));
+        return Err(format!(
+            "no ROMs given (start once with --bios <boot.rom>, then save the settings \
+             from the menu)\n\n{USAGE}"
+        ));
     }
     Ok(a)
 }
@@ -418,8 +483,9 @@ pub fn save_png(path: &std::path::Path, frame: &[u32]) -> std::io::Result<()> {
     w.write_image_data(&data).map_err(std::io::Error::other)
 }
 
-fn run() -> Result<(), String> {
-    let args = parse_args()?;
+/// Build the machine the options describe, with its cartridges and hard
+/// disks but without floppies or a sample rate.
+fn build(args: &Args) -> Result<Machine, String> {
     let roms = match (&args.bios, &args.rom_dir) {
         (Some(p), _) => RomSet::from_boot_rom(p),
         (None, Some(d)) => RomSet::from_dir(d, args.model == Model::Mindset2),
@@ -490,7 +556,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("cart{}: {e}", i + 1))?;
         }
         cart.nvram_en = ca.nvram;
-        if let Some(p) = &ca.nvram_file {
+        if let Some(p) = ca.nvram_file.as_ref().filter(|_| ca.nvram) {
             if let Ok(d) = std::fs::read(p) {
                 cart.load_nvram(&d);
             }
@@ -506,22 +572,6 @@ fn run() -> Result<(), String> {
                     (true, true) => " + 4 KB NVRAM".into(),
                 }
             );
-        }
-    }
-    for (i, p) in args.floppy.iter().enumerate() {
-        if let Some(p) = p {
-            let d = mindset::fdc::Disk::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            eprintln!(
-                "{}: {} ({}x{}x{}{}{})",
-                if i == 0 { "A" } else { "B" },
-                p.display(),
-                d.cyls,
-                d.heads,
-                d.spt,
-                if d.trk0_spt10 { ", track 0 x10" } else { "" },
-                if d.trk40_key { ", track 40 key" } else { "" }
-            );
-            m.board.fdc.drives[i] = Some(d);
         }
     }
     if let Some(p) = &args.hd {
@@ -559,7 +609,6 @@ fn run() -> Result<(), String> {
             eprintln!("--hd-ram: the M1001 needs the Hard Disk BIOS cart to see it");
         }
     }
-    let mut bridge = None;
     if let Some(l) = &args.rs232 {
         use mindset::rs232::Link;
         let u = &mut m.board.rs232;
@@ -568,20 +617,7 @@ fn run() -> Result<(), String> {
         u.link = match l.as_str() {
             "none" => Link::None,
             "loopback" => Link::Loopback,
-            t if t.starts_with("tcp:") => {
-                let port: u16 = t[4..]
-                    .parse()
-                    .map_err(|_| format!("--rs232 {t}: bad port"))?;
-                bridge = Some(
-                    serial::TcpBridge::open(port, args.rs232_log)
-                        .map_err(|e| format!("--rs232 {t}: {e}"))?,
-                );
-                eprintln!(
-                    "RS-232: listening on 127.0.0.1:{port} ({} baud 8N1)",
-                    args.rs232_baud
-                );
-                Link::Host
-            }
+            t if t.starts_with("tcp:") => Link::Host,
             t => {
                 return Err(format!(
                     "--rs232 {t}: expected none, loopback or tcp:<port>"
@@ -589,6 +625,7 @@ fn run() -> Result<(), String> {
             }
         };
     }
+    m.board.vdp.composite = args.composite;
     eprintln!(
         "Mindset {}: {} KB RAM, {} KB VRAM, {} KB BIOS",
         if m.board.bios_64k {
@@ -600,6 +637,86 @@ fn run() -> Result<(), String> {
         if m.board.vram_128k { 128 } else { 32 },
         roms.bios.len() / 1024
     );
+    Ok(m)
+}
+
+/// Load a floppy image and say what it is.
+fn load_floppy(drive: usize, p: &Path) -> Result<Disk, String> {
+    let d = Disk::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    eprintln!(
+        "{}: {} ({}x{}x{}{}{})",
+        ["A", "B"][drive],
+        p.display(),
+        d.cyls,
+        d.heads,
+        d.spt,
+        if d.trk0_spt10 { ", track 0 x10" } else { "" },
+        if d.trk40_key { ", track 40 key" } else { "" }
+    );
+    Ok(d)
+}
+
+/// Write a changed raw floppy image back (`--save-disks`).
+fn save_floppy(p: &Path, d: &mut Disk) -> Result<(), String> {
+    if d.dirty && d.imd {
+        eprintln!(
+            "not saved: {} (IMD images are not written back)",
+            p.display()
+        );
+    } else if d.dirty && !d.write_protect {
+        std::fs::write(p, &d.data).map_err(|e| format!("{}: {e}", p.display()))?;
+        d.dirty = false;
+        eprintln!("wrote {}", p.display());
+    }
+    Ok(())
+}
+
+/// Write back what survives a power cycle: the hard disk and the NVRAMs.
+fn save_machine(args: &Args, m: &mut Machine) -> Result<(), String> {
+    if let (Some(p), Some(hd)) = (&args.hd, &mut m.board.sasi.disks[0]) {
+        if hd.dirty {
+            std::fs::write(p, &hd.data).map_err(|e| format!("{}: {e}", p.display()))?;
+            hd.dirty = false;
+            eprintln!("wrote {}", p.display());
+        }
+    }
+    for (i, ca) in args.cart.iter().enumerate() {
+        if let (Some(p), Some(nv)) = (&ca.nvram_file, m.board.carts[i].nvram()) {
+            // The menu's own NVRAM files live in the settings folder.
+            if p.starts_with(settings::dir()) {
+                let _ = std::fs::create_dir_all(settings::dir());
+            }
+            std::fs::write(p, nv).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    if let Some(p) = &args.nvram {
+        std::fs::write(p, m.board.sys_nvram_snapshot())
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    #[cfg_attr(not(feature = "window"), allow(unused_mut))]
+    let mut args = parse_args(command_line()?)?;
+    let mut m = build(&args)?;
+    for i in 0..2 {
+        if let Some(p) = &args.floppy[i] {
+            m.board.fdc.drives[i] = Some(load_floppy(i, p)?);
+        }
+    }
+    let mut bridge = None;
+    if let Some(t) = args.rs232.as_deref().and_then(|l| l.strip_prefix("tcp:")) {
+        let port: u16 = t.parse().map_err(|_| format!("--rs232 tcp:{t}: bad port"))?;
+        bridge = Some(
+            serial::TcpBridge::open(port, args.rs232_log)
+                .map_err(|e| format!("--rs232 tcp:{t}: {e}"))?,
+        );
+        eprintln!(
+            "RS-232: listening on 127.0.0.1:{port} ({} baud 8N1)",
+            args.rs232_baud
+        );
+    }
 
     // Audio: the host device sets the sample rate; otherwise 48 kHz for
     // WAV capture, or no samples at all.
@@ -628,7 +745,6 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    m.board.vdp.composite = args.composite;
     let mut video_in = match &args.genlock {
         Some(spec) => Some(videoin::VideoIn::open(spec)?),
         None => None,
@@ -674,10 +790,7 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "window")]
         window::run(
             &mut m,
-            args.scale,
-            args.frames,
-            args.pad_log,
-            args.mouse_grab,
+            &mut args,
             bridge.as_mut(),
             video_in.as_mut(),
             #[cfg(feature = "audio")]
@@ -719,36 +832,13 @@ fn run() -> Result<(), String> {
         eprintln!("saved {}", p.display());
     }
     if args.save_disks {
-        for (i, p) in args.floppy.iter().enumerate() {
-            if let (Some(p), Some(d)) = (p, &m.board.fdc.drives[i]) {
-                if d.dirty && d.imd {
-                    eprintln!(
-                        "not saved: {} (IMD images are not written back)",
-                        p.display()
-                    );
-                } else if d.dirty && !d.write_protect {
-                    std::fs::write(p, &d.data).map_err(|e| format!("{}: {e}", p.display()))?;
-                    eprintln!("wrote {}", p.display());
-                }
+        for (p, d) in args.floppy.iter().zip(&mut m.board.fdc.drives) {
+            if let (Some(p), Some(d)) = (p, d) {
+                save_floppy(p, d)?;
             }
         }
     }
-    if let (Some(p), Some(hd)) = (&args.hd, &m.board.sasi.disks[0]) {
-        if hd.dirty {
-            std::fs::write(p, &hd.data).map_err(|e| format!("{}: {e}", p.display()))?;
-            eprintln!("wrote {}", p.display());
-        }
-    }
-    for (i, ca) in args.cart.iter().enumerate() {
-        if let (Some(p), Some(nv)) = (&ca.nvram_file, m.board.carts[i].nvram()) {
-            std::fs::write(p, nv).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-    }
-    if let Some(p) = &args.nvram {
-        std::fs::write(p, m.board.sys_nvram_snapshot())
-            .map_err(|e| format!("{}: {e}", p.display()))?;
-    }
-    Ok(())
+    save_machine(&args, &mut m)
 }
 
 fn main() -> ExitCode {

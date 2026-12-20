@@ -1,14 +1,19 @@
 //! Real-time window (minifb): video, keyboard, frame pacing.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use mindset::fdc::Disk;
 use mindset::keyboard::{keys as K, Key};
 use mindset::timing::{TU_FRAME, TU_PER_SEC};
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::Machine;
-use minifb::{Key as HK, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+
+use crate::menu::{Action, Key as MenuKey, Menu};
+use crate::Args;
 
 fn map_key(k: HK) -> Option<Key> {
     Some(match k {
@@ -273,32 +278,23 @@ fn keep_responsive() {
 #[cfg(not(target_os = "macos"))]
 fn keep_responsive() {}
 
-const TITLE: &str =
-    "Mindset — Alt+F12: reset, Alt+F11: System Configuration, Ctrl+Shift+R: hard reset, click: capture mouse";
-const TITLE_CAPTURED: &str = "Mindset — mouse captured: Ctrl+Shift+G releases";
+const TITLE: &str = "Mindset — right-click or Ctrl+Shift+M: menu, click: capture mouse";
+const TITLE_CAPTURED: &str =
+    "Mindset — mouse captured: Ctrl+Shift+G releases it, Ctrl+Shift+M: menu";
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    m: &mut Machine,
-    scale: usize,
-    frames: Option<u64>,
-    pad_log: bool,
-    mouse_grab: bool,
-    mut bridge: Option<&mut crate::serial::TcpBridge>,
-    video_in: Option<&mut crate::videoin::VideoIn>,
-    #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
-    wav: &mut Option<crate::wav::WavWriter>,
-) -> Result<(), String> {
+/// Open the window at `scale` (1, 2 or 4) and return it with its pixels
+/// per picture pixel.
+fn open_window(scale: usize) -> Result<(Window, f64), String> {
     let (scale, factor) = match scale {
         0 | 1 => (Scale::X1, 1.0),
         2 => (Scale::X2, 2.0),
         _ => (Scale::X4, 4.0),
     };
-    let mut win = Window::new(
+    let win = Window::new(
         if crate::pointer::supported() {
             TITLE
         } else {
-            "Mindset — Alt+F12: reset, Alt+F11: System Configuration, Ctrl+Shift+R: hard reset"
+            "Mindset — Ctrl+Shift+M: menu"
         },
         H_VIS,
         V_VIS,
@@ -308,10 +304,133 @@ pub fn run(
         },
     )
     .map_err(|e| e.to_string())?;
+    Ok((win, factor))
+}
+
+/// A host key as menu input.
+fn menu_key(k: HK) -> Option<MenuKey> {
+    Some(match k {
+        HK::Up => MenuKey::Up,
+        HK::Down => MenuKey::Down,
+        HK::Left => MenuKey::Left,
+        HK::Right => MenuKey::Right,
+        HK::Enter | HK::NumPadEnter => MenuKey::Enter,
+        HK::Escape | HK::Backspace => MenuKey::Back,
+        HK::PageUp => MenuKey::PageUp,
+        HK::PageDown => MenuKey::PageDown,
+        HK::Tab => MenuKey::Tab,
+        k => {
+            let (a, d) = (HK::A as u8, HK::Key0 as u8);
+            let n = k as u8;
+            let c = if (a..=HK::Z as u8).contains(&n) {
+                b'a' + n - a
+            } else if (d..=HK::Key9 as u8).contains(&n) {
+                b'0' + n - d
+            } else {
+                return None;
+            };
+            MenuKey::Char(c as char)
+        }
+    })
+}
+
+/// Put another image (or nothing) in a floppy drive, writing the old one
+/// back first if asked to.
+fn change_floppy(
+    m: &mut Machine,
+    args: &mut Args,
+    menu: &mut Menu,
+    drive: usize,
+    path: Option<PathBuf>,
+) -> Result<(), String> {
+    // Load first: a bad image must not cost the disk that is in now.
+    let mut new = match &path {
+        Some(p) => {
+            let len = std::fs::metadata(p).map_err(|e| e.to_string())?.len();
+            let d = crate::load_floppy(drive, p)?;
+            // Raw images have no header: go by the size.
+            if !d.imd && (!(160 * 1024..=1440 * 1024).contains(&len) || len % 512 != 0) {
+                return Err("Not a floppy image (160 KB to 1.44 MB, or .imd).".into());
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    if let (Some(old), Some(p)) = (&mut m.board.fdc.drives[drive], &args.floppy[drive]) {
+        if old.dirty {
+            if args.save_disks && !old.imd {
+                crate::save_floppy(p, old)?;
+                // The new image may be the one just written.
+                if let Some(p) = &path {
+                    new = Some(Disk::load(p).map_err(|e| e.to_string())?);
+                }
+            } else if !menu.confirmed(drive) {
+                return Err("Changes on this disk aren't saved. Again to drop them.".into());
+            }
+        }
+    }
+    m.board.fdc.drives[drive] = new;
+    args.floppy[drive] = path.clone();
+    menu.args.floppy[drive] = path;
+    Ok(())
+}
+
+/// Swap in a machine built from the menu's settings. Floppies stay in their
+/// drives; on an error the old machine keeps running.
+fn restart(m: &mut Machine, args: &mut Args, menu: &mut Menu) -> Result<(), String> {
+    // The new machine reads the same hard disk and NVRAM files.
+    crate::save_machine(args, m)?;
+    let mut new = crate::build(&menu.args)?;
+    new.board.audio.set_rate(m.board.audio.rate());
+    new.board.fdc.drives = std::mem::take(&mut m.board.fdc.drives);
+    if menu.args.nvram.is_none() {
+        let nv = m.board.sys_nvram_snapshot();
+        new.board.sys_nvram = if nv.iter().any(|b| *b != 0) {
+            Some(nv)
+        } else {
+            m.board.sys_nvram // before the BIOS set it up
+        };
+    }
+    for (i, c) in menu.args.cart.iter().enumerate() {
+        let old = &m.board.carts[i];
+        let cart = &mut new.board.carts[i];
+        if c.nvram_file.is_none() && cart.rom_loaded == old.rom_loaded {
+            if let (true, Some(nv)) = (cart.nvram_en, old.nvram()) {
+                cart.load_nvram(nv);
+            }
+        }
+    }
+    *m = new;
+    *args = menu.args.clone();
+    menu.restarted();
+    Ok(())
+}
+
+/// Save the picture as a new PNG in the current folder.
+fn screenshot(frame: &[u32]) -> Result<String, String> {
+    let name = chrono::Local::now()
+        .format("mindset-%Y%m%d-%H%M%S.png")
+        .to_string();
+    let path = std::path::absolute(&name).map_err(|e| e.to_string())?;
+    crate::save_png(&path, frame).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("saved {}", path.display());
+    Ok(format!("Saved {name}"))
+}
+
+pub fn run(
+    m: &mut Machine,
+    args: &mut Args,
+    mut bridge: Option<&mut crate::serial::TcpBridge>,
+    video_in: Option<&mut crate::videoin::VideoIn>,
+    #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
+    wav: &mut Option<crate::wav::WavWriter>,
+) -> Result<(), String> {
+    let (mut win, factor) = open_window(args.scale)?;
+    let (frames, mouse_grab) = (args.frames, args.mouse_grab);
     let mut mouse = HostMouse::new(factor);
     keep_responsive();
     #[cfg(not(feature = "gamepad"))]
-    let _ = pad_log;
+    let _ = args.pad_log;
 
     #[cfg(feature = "gamepad")]
     let mut pads = match crate::gamepad::Gamepads::open() {
@@ -336,18 +455,41 @@ pub fn run(
     let sink = sound.map(|s| s.sink());
     #[cfg(not(feature = "audio"))]
     let sink: Option<()> = None;
+    #[cfg(feature = "audio")]
+    if let Some(s) = sound {
+        s.set_volume(args.volume);
+    }
+    let mut menu = Menu::new(args, sink.is_some());
+    if args.menu {
+        menu.show();
+    }
+    let paused = AtomicBool::new(false);
     let mut shown = vec![0u32; H_VIS * V_VIS];
+    let mut overlay = shown.clone();
     std::thread::scope(|sc| -> Result<(), String> {
         let emu = sc.spawn(|| {
-            let r = emulate(&shared, &frame_no, &stop, frames, sink, video_in, wav);
+            let r = emulate(
+                &shared, &frame_no, &stop, &paused, frames, sink, video_in, wav,
+            );
             done.store(true, Ordering::Release);
             r
         });
+        // Keys the Mindset sees as held, and keys it must not see until
+        // they are released (they were pressed for the menu).
         let mut held: Vec<HK> = Vec::new();
+        let mut blocked: Vec<HK> = Vec::new();
+        let mut menu_chord = false;
+        let mut presses = crate::pointer::Presses::new();
+        // The click that closed the menu must not capture the mouse: it can
+        // be counted a moment before minifb shows the button as down.
+        let mut mouse_from: Option<Instant> = None;
+        let mut quit = false;
+        let mut script = args.menu_keys.clone().into_bytes().into_iter();
+        let mut script_at = Instant::now();
         let mut last_shown = 0;
         let mut first = true;
-        while win.is_open() && !done.load(Ordering::Acquire) {
-            let now_held = win.get_keys();
+        while !quit && win.is_open() && !done.load(Ordering::Acquire) {
+            let all_held = win.get_keys();
             #[cfg(feature = "gamepad")]
             let pad = pads.as_mut().map(|p| p.poll());
             let ctrl_shift = |k: &[HK]| {
@@ -355,10 +497,148 @@ pub fn run(
                     && k.iter()
                         .any(|k| matches!(k, HK::LeftShift | HK::RightShift))
             };
-            let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
+            let chord = ctrl_shift(&all_held) && all_held.contains(&HK::M);
+            let left = win.get_mouse_down(MouseButton::Left);
+            let right = win.get_mouse_down(MouseButton::Right);
+            let [left_press, right_press] = presses.poll(&mut win, [left, right]);
+            // Right-click opens the menu too, unless the Mindset has the mouse.
+            let right_click = right_press
+                && !menu.open
+                && mouse.capture
+                && !mouse.captured
+                && win.get_mouse_pos(MouseMode::Discard).is_some();
+            let mut scripted = None;
+            if Instant::now() >= script_at {
+                scripted = script.next();
+                let ms = if scripted == Some(b'.') { 1000 } else { 100 };
+                script_at = Instant::now() + Duration::from_millis(ms);
+            }
+            let toggle = chord && !menu_chord || right_click || scripted == Some(b'm');
+            menu_chord = chord;
+            let was_open = menu.open;
+            let mut actions = Vec::new();
+            if toggle {
+                if menu.open {
+                    menu.open = false;
+                } else {
+                    menu.show();
+                }
+            } else if menu.open {
+                for k in win.get_keys_pressed(KeyRepeat::Yes) {
+                    if let Some(k) = menu_key(k).filter(|_| menu.open && !chord) {
+                        actions.push(menu.key(k));
+                    }
+                }
+                let k = match scripted {
+                    Some(b'u') => Some(MenuKey::Up),
+                    Some(b'd') => Some(MenuKey::Down),
+                    Some(b'l') => Some(MenuKey::Left),
+                    Some(b'r') => Some(MenuKey::Right),
+                    Some(b'e') => Some(MenuKey::Enter),
+                    Some(b'b') => Some(MenuKey::Back),
+                    Some(b't') => Some(MenuKey::Tab),
+                    _ => None,
+                };
+                if let Some(k) = k.filter(|_| menu.open) {
+                    actions.push(menu.key(k));
+                }
+                if let Some((x, y)) = win.get_mouse_pos(MouseMode::Discard) {
+                    if menu.open {
+                        actions.push(menu.pointer(x, y, left_press));
+                    }
+                }
+                if let Some((_, dy)) = win.get_scroll_wheel() {
+                    if dy != 0.0 && menu.open {
+                        let k = if dy > 0.0 { MenuKey::Up } else { MenuKey::Down };
+                        actions.push(menu.key(k));
+                    }
+                }
+            }
+            let mut new_scale = None;
             {
                 let mut g = shared.lock().unwrap();
                 let m: &mut Machine = &mut g;
+                for a in actions {
+                    let r = match a {
+                        Action::None | Action::Close => Ok(()),
+                        Action::Floppy(i, p) => {
+                            let r = change_floppy(m, args, &mut menu, i, p);
+                            if r.is_ok() {
+                                menu.leave();
+                            }
+                            r
+                        }
+                        Action::Live => {
+                            let e = &menu.args;
+                            if e.scale != args.scale {
+                                new_scale = Some(e.scale);
+                            }
+                            args.scale = e.scale;
+                            args.volume = e.volume;
+                            args.composite = e.composite;
+                            args.beeper_hz = e.beeper_hz;
+                            args.mouse_on_a = e.mouse_on_a;
+                            args.no_ghosting = e.no_ghosting;
+                            args.save_disks = e.save_disks;
+                            m.board.vdp.composite = e.composite;
+                            m.board.audio.beeper_hz = e.beeper_hz;
+                            m.board.keys.mouse_on_a = e.mouse_on_a;
+                            m.board.keys.ghosting = !e.no_ghosting;
+                            #[cfg(feature = "audio")]
+                            if let Some(s) = sound {
+                                s.set_volume(e.volume);
+                            }
+                            Ok(())
+                        }
+                        Action::Restart => {
+                            let r = restart(m, args, &mut menu);
+                            if r.is_ok() {
+                                held.clear();
+                                menu.open = false;
+                            }
+                            r
+                        }
+                        Action::Reset => {
+                            m.reset();
+                            menu.open = false;
+                            Ok(())
+                        }
+                        Action::Screenshot => screenshot(&shown).map(|s| menu.say(s)),
+                        Action::Save => crate::settings::save(&args.settings, &menu.args)
+                            .map(|()| {
+                                eprintln!("saved {}", args.settings.display());
+                                menu.say("Saved. Start mindset without options to use them.");
+                            })
+                            .map_err(|e| format!("{}: {e}", args.settings.display())),
+                        Action::Quit => {
+                            quit = true;
+                            Ok(())
+                        }
+                    };
+                    if let Err(e) = r {
+                        eprintln!("menu: {e}");
+                        menu.say(e);
+                    }
+                }
+                if menu.open && !was_open {
+                    mouse.release(&mut win, m);
+                }
+                if was_open && !menu.open {
+                    blocked = all_held.clone();
+                    mouse_from = Some(Instant::now() + Duration::from_millis(150));
+                }
+                paused.store(menu.pauses(), Ordering::Release);
+                blocked.retain(|k| all_held.contains(k));
+                let now_held: Vec<HK> = if menu.open {
+                    Vec::new()
+                } else {
+                    all_held
+                        .iter()
+                        .copied()
+                        .filter(|k| !blocked.contains(k))
+                        .collect()
+                };
+                let release = ctrl_shift(&now_held) && now_held.contains(&HK::G);
                 for k in &held {
                     if !now_held.contains(k) {
                         if let Some(mk) = map_key(*k) {
@@ -379,10 +659,16 @@ pub fn run(
                 if mouse_grab && first {
                     mouse.grab(&mut win);
                 }
-                mouse.poll(&mut win, m, release);
+                if mouse_from.is_some_and(|t| !left && Instant::now() >= t) {
+                    mouse_from = None;
+                }
+                if !menu.open && mouse_from.is_none() {
+                    mouse.poll(&mut win, m, release);
+                }
                 #[cfg(feature = "gamepad")]
                 if let Some(j) = pad {
-                    if pad_log && j != m.board.keys.joystick {
+                    let j = if menu.open { 0 } else { j };
+                    if args.pad_log && j != m.board.keys.joystick {
                         let n = frame_no.load(Ordering::Relaxed);
                         eprintln!("frame {n}: joystick {j:06b} (B2 B1 R L D U)");
                     }
@@ -396,10 +682,25 @@ pub fn run(
                     shown.copy_from_slice(m.frame());
                     last_shown = n;
                 }
+                held = now_held;
             }
-            held = now_held;
             first = false;
-            win.update_with_buffer(&shown, H_VIS, V_VIS)
+            if let Some(s) = new_scale {
+                let (x, y) = win.get_position();
+                let (w, factor) = open_window(s)?;
+                win = w;
+                win.set_position(x, y);
+                mouse.scale = factor;
+                mouse.cursor_shown = true;
+            }
+            let picture = if menu.open {
+                overlay.copy_from_slice(&shown);
+                menu.draw(&mut overlay);
+                &overlay
+            } else {
+                &shown
+            };
+            win.update_with_buffer(picture, H_VIS, V_VIS)
                 .map_err(|e| e.to_string())?;
             // minifb limits updates to one per 4 ms; a little more keeps
             // this thread from spinning between emulated frames.
@@ -416,11 +717,14 @@ type Sink = Option<crate::sound::SoundSink>;
 #[cfg(not(feature = "audio"))]
 type Sink = Option<()>;
 
-/// The emulation thread: run frames until `stop` or the frame limit.
+/// The emulation thread: run frames until `stop` or the frame limit, except
+/// while `paused`.
+#[allow(clippy::too_many_arguments)]
 fn emulate(
     shared: &Mutex<&mut Machine>,
     frame_no: &AtomicU64,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     frames: Option<u64>,
     sink: Sink,
     mut video_in: Option<&mut crate::videoin::VideoIn>,
@@ -434,6 +738,15 @@ fn emulate(
     let mut audio_level: Option<f64> = None;
     let mut n = 0u64;
     while !stop.load(Ordering::Acquire) && frames.is_none_or(|f| n < f) {
+        if paused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+            next = Instant::now();
+            #[cfg(feature = "audio")]
+            {
+                audio_level = None;
+            }
+            continue;
+        }
         let samples = {
             // A stream (stdin) may block: read it before taking the lock.
             if let Some(v) = video_in.as_deref_mut() {
@@ -486,4 +799,107 @@ fn emulate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A folder with a blank boot ROM (the machine is never run).
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mindset-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("boot.rom"), vec![0u8; 38 * 1024]).unwrap();
+        d
+    }
+
+    fn setup(d: &Path, opts: &[&str]) -> (Args, Machine, Menu) {
+        let mut v = vec!["--bios".into(), d.join("boot.rom").display().to_string()];
+        v.extend(opts.iter().map(|s| s.to_string()));
+        let args = crate::parse_args(v).unwrap();
+        let m = crate::build(&args).unwrap();
+        let menu = Menu::new(&args, false);
+        (args, m, menu)
+    }
+
+    fn write_to(m: &mut Machine, drive: usize) {
+        let d = m.board.fdc.drives[drive].as_mut().unwrap();
+        d.data[0] = 0xAA;
+        d.dirty = true;
+    }
+
+    #[test]
+    fn floppy_changes_are_saved_or_asked_about() {
+        let dir = folder("floppy");
+        let (a, b) = (dir.join("a.img"), dir.join("b.img"));
+        std::fs::write(&a, vec![1u8; 368_640]).unwrap();
+        std::fs::write(&b, vec![2u8; 368_640]).unwrap();
+        std::fs::write(dir.join("no.img"), b"not a disk").unwrap();
+        let first = |p: &PathBuf| std::fs::read(p).unwrap()[0];
+        let (mut args, mut m, mut menu) = setup(&dir, &[]);
+
+        change_floppy(&mut m, &mut args, &mut menu, 0, Some(a.clone())).unwrap();
+        write_to(&mut m, 0);
+        // A bad image leaves the disk in the drive.
+        let bad = Some(dir.join("no.img"));
+        assert!(change_floppy(&mut m, &mut args, &mut menu, 0, bad).is_err());
+        assert_eq!(args.floppy[0].as_ref(), Some(&a));
+        // Not saving: asked once, then dropped.
+        assert!(change_floppy(&mut m, &mut args, &mut menu, 0, None).is_err());
+        assert!(m.board.fdc.drives[0].is_some());
+        change_floppy(&mut m, &mut args, &mut menu, 0, None).unwrap();
+        assert!(m.board.fdc.drives[0].is_none() && args.floppy[0].is_none());
+        assert_eq!(first(&a), 1);
+
+        // Saving: written when swapped, also for the same image again.
+        args.save_disks = true;
+        change_floppy(&mut m, &mut args, &mut menu, 1, Some(a.clone())).unwrap();
+        write_to(&mut m, 1);
+        change_floppy(&mut m, &mut args, &mut menu, 1, Some(a.clone())).unwrap();
+        assert_eq!(first(&a), 0xAA);
+        assert_eq!(m.board.fdc.drives[1].as_ref().unwrap().data[0], 0xAA);
+        change_floppy(&mut m, &mut args, &mut menu, 1, Some(b)).unwrap();
+        assert_eq!(m.board.fdc.drives[1].as_ref().unwrap().data[0], 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restart_keeps_disks_and_survives_errors() {
+        let dir = folder("restart");
+        let (hd, fl) = (dir.join("c.hdv"), dir.join("a.img"));
+        std::fs::write(&hd, vec![0u8; 306 * 4 * 17 * 512]).unwrap();
+        std::fs::write(&fl, vec![1u8; 368_640]).unwrap();
+        let hd_opt = hd.display().to_string();
+        let (mut args, mut m, mut menu) = setup(&dir, &["--hd", &hd_opt, "--cart2-nvram"]);
+        change_floppy(&mut m, &mut args, &mut menu, 0, Some(fl)).unwrap();
+        write_to(&mut m, 0);
+        let c = m.board.sasi.disks[0].as_mut().unwrap();
+        c.data[7] = 0x55;
+        c.dirty = true;
+        m.board.carts[1].load_nvram(&[9, 8, 7]);
+        m.board.audio.set_rate(44_100);
+
+        // Half a cartridge: refused, and the old machine is still there.
+        menu.args.cart[0].lo = Some(dir.join("boot.rom"));
+        menu.args.stereo = true;
+        assert!(restart(&mut m, &mut args, &mut menu).is_err());
+        assert!(m.board.fdc.drives[0].is_some() && !m.board.stereo_en && !args.stereo);
+        // Nothing written to the hard disk is lost either way.
+        assert_eq!(std::fs::read(&hd).unwrap()[7], 0x55);
+
+        menu.args.cart[0].lo = None;
+        menu.args.ram_kb = Some(384);
+        restart(&mut m, &mut args, &mut menu).unwrap();
+        assert!(m.board.stereo_en && args.stereo);
+        assert_eq!(m.board.ram_top, 384 * 1024);
+        assert_eq!(m.board.audio.rate(), 44_100);
+        // The floppy stays in with its unsaved changes; the disk and the
+        // unsaved NVRAM carry over.
+        let f = m.board.fdc.drives[0].as_ref().unwrap();
+        assert!(f.dirty && f.data[0] == 0xAA);
+        assert_eq!(m.board.sasi.disks[0].as_ref().unwrap().data[7], 0x55);
+        assert_eq!(m.board.carts[1].nvram().unwrap()[..3], [9, 8, 7]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
