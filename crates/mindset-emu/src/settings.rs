@@ -29,6 +29,33 @@ pub fn default_path() -> PathBuf {
     dir().join("settings.txt")
 }
 
+fn home() -> Option<PathBuf> {
+    let v = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(v)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where file lists start: the current folder, or the home folder when
+/// started by the desktop (macOS starts apps in `/`).
+pub fn start_dir() -> PathBuf {
+    std::env::current_dir()
+        .ok()
+        .filter(|d| d.parent().is_some())
+        .or_else(home)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Where screenshots go: as `start_dir`, but Pictures instead of home.
+pub fn picture_dir() -> PathBuf {
+    let d = start_dir();
+    let pictures = d.join("Pictures");
+    if Some(&d) == home().as_ref() && pictures.is_dir() {
+        return pictures;
+    }
+    d
+}
+
 /// The options in a settings file, as command-line arguments.
 pub fn parse(text: &str) -> Vec<String> {
     let mut v = Vec::new();

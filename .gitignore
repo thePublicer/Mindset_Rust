@@ -12,3 +12,4 @@
 *.hdv
 *.nvram
 /out
+/dist

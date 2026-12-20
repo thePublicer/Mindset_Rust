@@ -116,6 +116,8 @@ pub struct Menu {
     /// A floppy whose unsaved changes the user was warned about.
     confirm: Option<usize>,
     sound: bool,
+    /// No machine to run yet: there is no usable system ROM.
+    waiting: bool,
     /// Last pointer position, to select a row only when it moves.
     mouse: Option<(f32, f32)>,
 }
@@ -145,6 +147,7 @@ impl Menu {
             message: String::new(),
             confirm: None,
             sound,
+            waiting: false,
             mouse: None,
         }
     }
@@ -157,10 +160,34 @@ impl Menu {
         self.go(Page::Main, 0);
     }
 
+    /// Open the menu on a problem at startup. `wanted` are the options that
+    /// were asked for; without a running machine the menu stays open until
+    /// one starts.
+    pub fn problem(&mut self, wanted: Args, running: bool, why: &str) {
+        self.show();
+        self.waiting = !running;
+        self.args = wanted;
+        if !running && self.args.bios.is_none() && self.args.rom_dir.is_none() {
+            self.back.push((Page::Main, 1));
+            self.go(Page::Files(Pick::Bios), 0);
+            self.browse(Pick::Bios);
+        }
+        self.say(why);
+    }
+
+    /// Close the menu, if there is a machine to go back to.
+    pub fn try_close(&mut self) {
+        if self.waiting {
+            self.say("Choose a system ROM first.");
+        } else {
+            self.open = false;
+        }
+    }
+
     /// The machine stands still, except on the page whose settings (volume,
     /// composite) are judged by hearing and seeing them.
     pub fn pauses(&self) -> bool {
-        self.open && self.page != Page::Display
+        self.waiting || self.open && self.page != Page::Display
     }
 
     pub fn say(&mut self, s: impl Into<String>) {
@@ -178,6 +205,7 @@ impl Menu {
     /// The machine now runs with the edited options.
     pub fn restarted(&mut self) {
         self.applied = settings::machine_options(&self.args);
+        self.waiting = false;
     }
 
     fn pending(&self) -> bool {
@@ -388,6 +416,18 @@ impl Menu {
                 v
             }
         };
+        if self.waiting && self.page == Page::Main {
+            v.retain(|r| !matches!(r.item, Item::Resume | Item::Reset | Item::Screenshot));
+            v.insert(
+                0,
+                row(
+                    "System ROM",
+                    file(&a.bios, "(none)"),
+                    Item::Open(Page::Files(Pick::Bios)),
+                ),
+            );
+            v.insert(0, row("Start the Mindset", String::new(), Item::Restart));
+        }
         if matches!(self.page, Page::Machine | Page::Cart(_)) && self.pending() {
             v.push(row(
                 "Restart with these settings",
@@ -455,8 +495,12 @@ impl Menu {
     }
 
     fn close(&mut self) -> Action {
-        self.open = false;
-        Action::Close
+        self.try_close();
+        if self.open {
+            Action::None
+        } else {
+            Action::Close
+        }
     }
 
     fn enter(&mut self, item: Item) -> Action {
@@ -593,6 +637,10 @@ impl Menu {
             Pick::Bios => {
                 a.bios = path;
                 a.rom_dir = None;
+                if self.waiting {
+                    self.leave();
+                    return Action::Restart;
+                }
             }
             Pick::Hd => a.hd = path,
             Pick::Cart(i) => {
@@ -651,8 +699,7 @@ impl Menu {
                 }
             })
             .next()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .unwrap_or_else(settings::start_dir);
         self.list(dir, pick);
         if let Some(p) = cur.and_then(|p| std::path::absolute(p).ok()) {
             self.select_path(&p);
@@ -795,10 +842,24 @@ impl Menu {
                 text(px, x0, y, &s, HINT);
             }
         } else {
-            text(px, x0, y, &head(&self.message, COLS), WARN);
+            // Long messages (paths) use the free lines above.
+            let chars: Vec<char> = self.message.chars().collect();
+            let free = 1 + ROWS.saturating_sub(rows.len() + 1);
+            let lines: Vec<String> = chars.chunks(COLS).map(|c| c.iter().collect()).collect();
+            if lines.len() <= free {
+                for (i, l) in lines.iter().enumerate() {
+                    text(px, x0, y - (lines.len() - 1 - i) * ROW_H, l, WARN);
+                }
+            } else {
+                text(px, x0, y, &tail(&self.message, COLS), WARN);
+            }
         }
         let hint = match self.page {
+            Page::Main if self.waiting => "Arrows, Enter",
             Page::Main => "Arrows, Enter; Esc resumes. The machine is paused.",
+            Page::Files(Pick::Bios) if self.waiting => {
+                "Choose the system ROM (boot.rom). Enter: choose"
+            }
             Page::Files(_) if self.all_files => "Enter: choose  Tab: known types only  Esc: back",
             Page::Files(_) => "Enter: choose  Tab: show all files  Esc: back",
             Page::Display => "Left/Right: change  Esc: back. Machine is running.",
@@ -1038,6 +1099,27 @@ mod tests {
         // Outside the list: nothing.
         assert!(matches!(m.pointer(5.0, y, true), Action::None));
         assert_eq!(m.page, Page::Display);
+    }
+
+    #[test]
+    fn first_start_asks_for_the_rom() {
+        let a = parse_args(vec!["--stereo".into()]).unwrap();
+        let mut m = Menu::new(&crate::blank(&a), true);
+        m.problem(a, false, "Choose");
+        assert_eq!(m.page, Page::Files(Pick::Bios));
+        assert!(m.pauses());
+        m.key(Key::Back);
+        assert_eq!(m.rows()[0].item, Item::Restart);
+        // There is nothing to go back to.
+        assert!(matches!(m.key(Key::Back), Action::None));
+        m.try_close();
+        assert!(m.open);
+        go(&mut m, "System ROM");
+        m.key(Key::Enter);
+        assert!(matches!(m.chosen(Some("/b.rom".into())), Action::Restart));
+        m.restarted();
+        m.try_close();
+        assert!(!m.open && !m.pauses() && m.args.stereo);
     }
 
     /// Every page draws inside the picture; `MENU_PNG=<dir>` saves them.

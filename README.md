@@ -35,6 +35,22 @@ screen, and Vyper in play with joystick control.
 cargo build --release
 ```
 
+## Packages
+
+`packaging/` turns the emulator into an application that starts from a double-click, each script
+run on its own system and writing to `dist/`:
+
+| System | Command | Result |
+|---|---|---|
+| macOS | `packaging/macos.sh` (`--universal` for Apple silicon + Intel) | `Mindset.app` and a zip |
+| Windows | `packaging/windows.ps1` | zip with `mindset.exe` |
+| Linux | `packaging/linux.sh` | `.tar.gz` (with `install.sh` for the applications menu) and `.deb` |
+
+`.github/workflows/build.yml` builds all of them on GitHub; pushing a tag such as `v0.1.0`
+publishes them as a release. The first start asks for the system ROM and remembers it. The
+packages are not signed by Apple or Microsoft, so both systems warn the first time
+(see `packaging/README.txt`).
+
 ## Run
 
 ROMs are not included (see `roms/README.md`).

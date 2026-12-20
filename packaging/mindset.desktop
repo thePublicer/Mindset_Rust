@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mindset
+Comment=Emulator of the 1984 Mindset computer
+Exec=mindset
+Icon=mindset
+Terminal=false
+Categories=System;Emulator;

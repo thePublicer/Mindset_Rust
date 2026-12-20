@@ -55,6 +55,49 @@ mod imp {
         }
     }
 
+    /// Set when macOS asks the app to quit.
+    static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    objc2::define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the class
+        // has no Drop or instance variables.
+        #[unsafe(super(objc2::runtime::NSObject))]
+        #[name = "MindsetAppDelegate"]
+        struct AppDelegate;
+
+        impl AppDelegate {
+            #[unsafe(method(applicationShouldTerminate:))]
+            fn should_terminate(&self, _app: *mut objc2::runtime::AnyObject) -> usize {
+                QUIT.store(true, std::sync::atomic::Ordering::Release);
+                0 // NSTerminateCancel: the window loop ends the process
+            }
+        }
+    );
+
+    /// Cmd+Q and the Dock's Quit end the process on the spot, before disks
+    /// are written back: turn them into a request for the window loop.
+    pub fn catch_quit() {
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{msg_send, rc::Retained, ClassType};
+        let Some(cls) = AnyClass::get(c"NSApplication") else {
+            return;
+        };
+        // SAFETY: documented AppKit calls on the main thread (minifb's). The
+        // app does not retain its delegate, so it is leaked on purpose.
+        unsafe {
+            let app: *mut AnyObject = msg_send![cls, sharedApplication];
+            let d: Option<Retained<AppDelegate>> = msg_send![AppDelegate::class(), new];
+            if let (false, Some(d)) = (app.is_null(), d) {
+                let _: () = msg_send![app, setDelegate: &*d];
+                std::mem::forget(d);
+            }
+        }
+    }
+
+    pub fn quit_requested() -> bool {
+        QUIT.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Left and right button presses so far, anywhere in the session.
     /// minifb drains all events at once, so it misses a press and release
     /// between two polls (a quick trackpad tap); the counter does not.
@@ -208,6 +251,20 @@ pub fn warp(x: f64, y: f64) {
 /// Whether the emulator window (or app) has the input focus.
 pub fn focused(win: &mut minifb::Window) -> bool {
     imp::focused(win)
+}
+
+/// Let the system's own Quit command (macOS) end the window loop, so that
+/// disks and settings are saved.
+pub fn catch_quit() {
+    #[cfg(target_os = "macos")]
+    imp::catch_quit();
+}
+
+pub fn quit_requested() -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::quit_requested();
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Finds new button presses, also ones too short for minifb to show (where

@@ -35,7 +35,7 @@ Without options, mindset starts with the settings saved from the window's menu
   --settings <file>     Start from this settings file (the menu saves to it);
                         options after it override or add to it
 
-ROMs (one of):
+ROMs (one of; without them the window asks for a boot.rom):
   --bios <boot.rom>     MiSTer-style 38 KB (M1001) or 70 KB (Mindset II) boot.rom
   --rom-dir <dir>       Directory with the MAME ROM files
 
@@ -194,24 +194,27 @@ struct Args {
     mouse_grab: bool,
     menu: bool,
     menu_keys: String,
+    /// Started from the saved settings (or nothing), e.g. by a double-click:
+    /// problems are shown in the window, since there may be no terminal.
+    saved_start: bool,
 }
 
 /// The command line, with the settings file (if one applies) put first.
-fn command_line() -> Result<Vec<String>, String> {
+fn command_line() -> Result<(Vec<String>, bool), String> {
     let mut v: Vec<String> = std::env::args().skip(1).collect();
     let file = match v.iter().position(|a| a == "--settings") {
         Some(i) if i + 1 < v.len() => PathBuf::from(&v[i + 1]),
         None if v.is_empty() => settings::default_path(),
-        _ => return Ok(v),
+        _ => return Ok((v, false)),
     };
     match std::fs::read_to_string(&file) {
         Ok(t) => {
             eprintln!("Settings: {}", file.display());
             v.splice(0..0, settings::parse(&t));
-            Ok(v)
+            Ok((v, true))
         }
         // Not saved yet.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((v, true)),
         Err(e) => Err(format!("{}: {e}", file.display())),
     }
 }
@@ -259,6 +262,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         mouse_grab: false,
         menu: false,
         menu_keys: String::new(),
+        saved_start: false,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -409,11 +413,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
     }
-    if a.bios.is_none() && a.rom_dir.is_none() {
-        return Err(format!(
-            "no ROMs given (start once with --bios <boot.rom>, then save the settings \
-             from the menu)\n\n{USAGE}"
-        ));
+    let window = cfg!(feature = "window") && !a.headless;
+    if a.bios.is_none() && a.rom_dir.is_none() && !window {
+        return Err(format!("no ROMs given\n\n{USAGE}"));
     }
     Ok(a)
 }
@@ -483,13 +485,35 @@ pub fn save_png(path: &std::path::Path, frame: &[u32]) -> std::io::Result<()> {
     w.write_image_data(&data).map_err(std::io::Error::other)
 }
 
+/// The options without anything that needs a file: the machine that stands
+/// still behind the menu until a system ROM is chosen. Its own options must
+/// name no disk or NVRAM, or they would be overwritten on exit.
+fn blank(args: &Args) -> Args {
+    Args {
+        bios: None,
+        rom_dir: None,
+        nvram: None,
+        cart: Default::default(),
+        floppy: [None, None],
+        hd: None,
+        hd_ram: false,
+        ..args.clone()
+    }
+}
+
 /// Build the machine the options describe, with its cartridges and hard
 /// disks but without floppies or a sample rate.
 fn build(args: &Args) -> Result<Machine, String> {
     let roms = match (&args.bios, &args.rom_dir) {
         (Some(p), _) => RomSet::from_boot_rom(p),
         (None, Some(d)) => RomSet::from_dir(d, args.model == Model::Mindset2),
-        _ => unreachable!(),
+        // See `blank`: such a machine is never run.
+        (None, None) => Ok(RomSet {
+            bios: vec![0; 0x8000],
+            sys_mcu: vec![0; 0x800],
+            snd_mcu: vec![0; 0x800],
+            kbd_mcu: vec![0; 0x800],
+        }),
     }
     .map_err(|e| e.to_string())?;
 
@@ -698,11 +722,41 @@ fn save_machine(args: &Args, m: &mut Machine) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     #[cfg_attr(not(feature = "window"), allow(unused_mut))]
-    let mut args = parse_args(command_line()?)?;
-    let mut m = build(&args)?;
+    let (line, saved_start) = command_line()?;
+    let mut args = parse_args(line)?;
+    args.saved_start = saved_start;
+    // What the menu starts with, and why the machine can't run yet.
+    #[cfg_attr(not(feature = "window"), allow(unused_variables))]
+    let wanted = args.clone();
+    let mut problem = None;
+    if args.bios.is_none() && args.rom_dir.is_none() {
+        eprintln!("No system ROM yet: choose one in the window (--help lists the options)");
+        problem = Some("Choose the system ROM: a 38 or 70 KB boot.rom".to_string());
+        args = blank(&args);
+    }
+    let mut m = match build(&args) {
+        Err(e) if saved_start && !args.headless => {
+            eprintln!("{e}");
+            problem = Some(e);
+            args = blank(&args);
+            build(&args)?
+        }
+        r => r?,
+    };
     for i in 0..2 {
-        if let Some(p) = &args.floppy[i] {
-            m.board.fdc.drives[i] = Some(load_floppy(i, p)?);
+        if let Some(p) = &wanted.floppy[i] {
+            match load_floppy(i, p) {
+                Ok(d) => {
+                    m.board.fdc.drives[i] = Some(d);
+                    args.floppy[i] = Some(p.clone());
+                }
+                Err(e) if saved_start && !args.headless => {
+                    eprintln!("{e}");
+                    args.floppy[i] = None;
+                    problem.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     let mut bridge = None;
@@ -791,6 +845,8 @@ fn run() -> Result<(), String> {
         window::run(
             &mut m,
             &mut args,
+            wanted,
+            problem,
             bridge.as_mut(),
             video_in.as_mut(),
             #[cfg(feature = "audio")]
@@ -841,7 +897,27 @@ fn run() -> Result<(), String> {
     save_machine(&args, &mut m)
 }
 
+/// Started by a double-click, Windows opens a console just for us: close it.
+/// From a terminal there is another process on it, and it stays.
+#[cfg(windows)]
+fn drop_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut list = [0u32; 2];
+    // SAFETY: the buffer holds the two entries its count says.
+    unsafe {
+        if std::env::args_os().len() == 1 && GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    drop_own_console();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -401,25 +401,30 @@ fn restart(m: &mut Machine, args: &mut Args, menu: &mut Menu) -> Result<(), Stri
         }
     }
     *m = new;
+    // The drives hold what they held, whatever was asked for at startup.
+    menu.args.floppy = args.floppy.clone();
     *args = menu.args.clone();
     menu.restarted();
     Ok(())
 }
 
-/// Save the picture as a new PNG in the current folder.
+/// Save the picture as a new PNG (see `picture_dir`).
 fn screenshot(frame: &[u32]) -> Result<String, String> {
     let name = chrono::Local::now()
         .format("mindset-%Y%m%d-%H%M%S.png")
         .to_string();
-    let path = std::path::absolute(&name).map_err(|e| e.to_string())?;
+    let path = crate::settings::picture_dir().join(name);
     crate::save_png(&path, frame).map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!("saved {}", path.display());
-    Ok(format!("Saved {name}"))
+    Ok(format!("Saved {}", path.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     m: &mut Machine,
     args: &mut Args,
+    wanted: Args,
+    problem: Option<String>,
     mut bridge: Option<&mut crate::serial::TcpBridge>,
     video_in: Option<&mut crate::videoin::VideoIn>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
@@ -429,6 +434,7 @@ pub fn run(
     let (frames, mouse_grab) = (args.frames, args.mouse_grab);
     let mut mouse = HostMouse::new(factor);
     keep_responsive();
+    crate::pointer::catch_quit();
     #[cfg(not(feature = "gamepad"))]
     let _ = args.pad_log;
 
@@ -460,10 +466,13 @@ pub fn run(
         s.set_volume(args.volume);
     }
     let mut menu = Menu::new(args, sink.is_some());
-    if args.menu {
+    if let Some(why) = problem {
+        let running = args.bios.is_some() || args.rom_dir.is_some();
+        menu.problem(wanted, running, &why);
+    } else if args.menu {
         menu.show();
     }
-    let paused = AtomicBool::new(false);
+    let paused = AtomicBool::new(menu.pauses());
     let mut shown = vec![0u32; H_VIS * V_VIS];
     let mut overlay = shown.clone();
     std::thread::scope(|sc| -> Result<(), String> {
@@ -488,7 +497,11 @@ pub fn run(
         let mut script_at = Instant::now();
         let mut last_shown = 0;
         let mut first = true;
-        while !quit && win.is_open() && !done.load(Ordering::Acquire) {
+        while !quit
+            && !crate::pointer::quit_requested()
+            && win.is_open()
+            && !done.load(Ordering::Acquire)
+        {
             let all_held = win.get_keys();
             #[cfg(feature = "gamepad")]
             let pad = pads.as_mut().map(|p| p.poll());
@@ -519,7 +532,7 @@ pub fn run(
             let mut actions = Vec::new();
             if toggle {
                 if menu.open {
-                    menu.open = false;
+                    menu.try_close();
                 } else {
                     menu.show();
                 }
@@ -591,8 +604,15 @@ pub fn run(
                             Ok(())
                         }
                         Action::Restart => {
+                            let first = args.bios.is_none() && args.rom_dir.is_none();
                             let r = restart(m, args, &mut menu);
                             if r.is_ok() {
+                                // The first ROM: start with it from now on.
+                                if first && args.saved_start && !args.settings.exists() {
+                                    if let Err(e) = crate::settings::save(&args.settings, args) {
+                                        eprintln!("{}: {e}", args.settings.display());
+                                    }
+                                }
                                 held.clear();
                                 menu.open = false;
                             }
