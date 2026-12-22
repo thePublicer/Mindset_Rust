@@ -67,11 +67,25 @@ impl<B: Bus> Sys<'_, B> {
             };
         }
         self.extra += self.bus.mem_wait(addr) + self.pcb.mem_waits(addr);
+        self.mem8(addr)
+    }
+
+    fn mem8(&mut self, addr: u32) -> u8 {
         if addr & 1 != 0 {
             (self.bus.mem_read(addr & !1, HI) >> 8) as u8
         } else {
             self.bus.mem_read(addr, LO) as u8
         }
+    }
+
+    /// A code byte from the prefetch queue: no bus cycle or wait states of
+    /// its own. [`Cpu::biu`] charges the prefetch cycles, waits included.
+    fn code8(&mut self, addr: u32) -> u8 {
+        self.fetched += 1;
+        if let Some(r) = self.pcb.decode_mem(addr) {
+            return (self.pcb.read(r) >> (8 * (addr & 1))) as u8;
+        }
+        self.mem8(addr)
     }
 
     fn wr8(&mut self, addr: u32, v: u8) {
@@ -365,11 +379,7 @@ impl Cpu {
     // ------------------------------------------------------------------
 
     fn fetch8<B: Bus>(&mut self, s: &mut Sys<B>) -> u8 {
-        // Code comes from the prefetch queue, not an EU bus cycle.
-        let c = s.cycles;
-        let v = s.rd8(lin(self.sregs[CS], self.ip));
-        s.cycles = c;
-        s.fetched += 1;
+        let v = s.code8(lin(self.sregs[CS], self.ip));
         self.ip = self.ip.wrapping_add(1);
         v
     }
@@ -2042,6 +2052,36 @@ mod tests {
         };
         assert_eq!(run(0), 24 * 6);
         assert_eq!(run(1), 24 * 15 / 2);
+    }
+
+    #[test]
+    fn code_fetches_take_no_data_wait_states() {
+        // Code bytes come from the queue: the bus's data waits (which also
+        // move its arbitration state) are not for them, only `fetch_wait`.
+        let run = |mw: u32, prefetch: bool| {
+            let mut bus = SlowMem {
+                ram: Ram {
+                    mem: vec![0; 0x100000],
+                    io: vec![],
+                },
+                mw,
+            };
+            // mov ax,imm16 ; nop: no data accesses.
+            let code = [0xB8, 0x34, 0x12, 0x90].repeat(16);
+            bus.ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            // mov ax,[2000h]: one data access.
+            bus.ram.mem[0x1040..0x1043].copy_from_slice(&[0xA1, 0x00, 0x20]);
+            let mut chip = I186::new();
+            chip.cpu.prefetch_model = prefetch;
+            chip.cpu.sregs = [0, 0x0100, 0, 0];
+            chip.cpu.ip = 0;
+            let code: u32 = (0..32).map(|_| chip.step(&mut bus)).sum();
+            (code, chip.step(&mut bus))
+        };
+        for prefetch in [false, true] {
+            let (code, data) = run(0, prefetch);
+            assert_eq!(run(3, prefetch), (code, data + 3), "{prefetch}");
+        }
     }
 
     #[test]

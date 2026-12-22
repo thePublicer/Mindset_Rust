@@ -335,6 +335,12 @@ cycles also add the board's waits (cartridge, frame-buffer contention). Effect: 
 14,050,653 -> 14,050,741 instructions together with the GCP change below (+1,032 for these waits
 alone).
 
+Until 2026-12-22 `Cpu::fetch8` also charged every code byte the wait states of a data access (chip
+select, cartridge, frame-buffer contention), on top of the prefetch cycles' own, and moved the
+frame-buffer arbitration state for code run from there. It now reads through `Sys::code8`, which
+charges nothing: `Cpu::biu` alone accounts for code fetches. Effect: the DOS boot 13,805,050 ->
+13,804,833 instructions; Vyper's tempo against the recordings is unchanged (1.0003x, 0.9991x).
+
 ## GCP speed from The 8-Bit Guy's video
 
 The 8-Bit Guy's "Mindset-The graphics workstation you've never heard of!" (2019, real Mindset,
