@@ -12,7 +12,8 @@ use mindset::vdp::{H_VIS, V_VIS};
 use mindset::Machine;
 use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
-use crate::menu::{Action, Key as MenuKey, Menu};
+use crate::menu::{Action, Key as MenuKey, Menu, Pick};
+use crate::menubar::{self, Bar, Cable, Cmd};
 use crate::serial::TcpBridge;
 use crate::videoin::VideoIn;
 use crate::Args;
@@ -145,6 +146,14 @@ impl HostMouse {
             acc: (0.0, 0.0),
             scale,
             cursor_shown: true,
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match (self.capture, self.captured) {
+            (false, _) => TITLE_HOVER,
+            (_, false) => TITLE,
+            (_, true) => TITLE_CAPTURED,
         }
     }
 
@@ -281,6 +290,7 @@ fn keep_responsive() {
 fn keep_responsive() {}
 
 const TITLE: &str = "Mindset — right-click or Ctrl+Shift+M: menu, click: capture mouse";
+const TITLE_HOVER: &str = "Mindset — Ctrl+Shift+M: menu";
 const TITLE_CAPTURED: &str =
     "Mindset — mouse captured: Ctrl+Shift+G releases it, Ctrl+Shift+M: menu";
 
@@ -296,7 +306,7 @@ fn open_window(scale: usize) -> Result<(Window, f64), String> {
         if crate::pointer::supported() {
             TITLE
         } else {
-            "Mindset — Ctrl+Shift+M: menu"
+            TITLE_HOVER
         },
         H_VIS,
         V_VIS,
@@ -306,7 +316,31 @@ fn open_window(scale: usize) -> Result<(Window, f64), String> {
         },
     )
     .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    ignore_early_keys(&win);
     Ok((win, factor))
+}
+
+/// minifb installs its key handler after a window's first update, but passes
+/// modifier keys to it without a check: letting go of Command (as in Cmd+2)
+/// before then calls a null pointer. Give the new window a handler until
+/// minifb sets its own.
+#[cfg(target_os = "macos")]
+fn ignore_early_keys(win: &Window) {
+    use std::ffi::c_void;
+    extern "C" fn key(_data: *mut c_void, _key: i32, _state: i32) {}
+    extern "C" fn char(_data: *mut c_void, _char: u32) {}
+    // In minifb's MacMiniFB.m.
+    extern "C" {
+        fn mfb_set_key_callback(
+            window: *mut c_void,
+            data: *mut c_void,
+            key: extern "C" fn(*mut c_void, i32, i32),
+            char: extern "C" fn(*mut c_void, u32),
+        );
+    }
+    // SAFETY: a live window; the handlers don't use their data pointer.
+    unsafe { mfb_set_key_callback(win.get_window_handle(), std::ptr::null_mut(), key, char) }
 }
 
 /// A host key as menu input.
@@ -334,6 +368,58 @@ fn menu_key(k: HK) -> Option<MenuKey> {
             MenuKey::Char(c as char)
         }
     })
+}
+
+/// What a file dialog asks for.
+fn prompt(p: Pick) -> &'static str {
+    match p {
+        Pick::Floppy(0) => "Choose a floppy image for drive A",
+        Pick::Floppy(_) => "Choose a floppy image for drive B",
+        Pick::Genlock => "Choose a picture or 752x480 RGB24 video for genlock",
+        Pick::Bios => "Choose the Mindset's system ROM",
+        Pick::Hd => "Choose a hard disk image",
+        Pick::Cart(_) => "Choose a cartridge ROM",
+        Pick::CartLo(_) => "Choose the cartridge's even (LO) EPROM",
+        Pick::CartHi(_) => "Choose the cartridge's odd (HI) EPROM",
+    }
+}
+
+/// Carry out a menu bar command on the edited options; file dialogs and
+/// messages are the caller's.
+fn command(menu: &mut Menu, cmd: Cmd) -> Action {
+    let a = &mut menu.args;
+    match cmd {
+        Cmd::Clear(p) => return menu.put(p, None),
+        Cmd::Toggle(i) => return menu.change(i, 1, true),
+        Cmd::Scale(n) => a.scale = n,
+        Cmd::Volume(v) => a.volume = v,
+        Cmd::Beeper(hz) => a.beeper_hz = hz,
+        Cmd::Baud(b) => a.rs232_baud = b,
+        Cmd::Ram(kb) => {
+            a.ram_kb = kb;
+            return Action::None;
+        }
+        Cmd::HdType(t) => {
+            a.hd_type = t;
+            return Action::None;
+        }
+        Cmd::Cable(c) => {
+            let tcp = menu.tcp_port();
+            menu.args.rs232 = match c {
+                Cable::NotFitted => None,
+                Cable::Nothing => Some("none".into()),
+                Cable::Loopback => Some("loopback".into()),
+                Cable::Tcp => Some(format!("tcp:{tcp}")),
+            };
+        }
+        Cmd::Reset => return Action::Reset,
+        Cmd::Restart => return Action::Restart,
+        Cmd::Screenshot => return Action::Screenshot,
+        Cmd::Save => return Action::Save,
+        Cmd::Quit => return Action::Quit,
+        Cmd::Pick(_) | Cmd::Pause | Cmd::Settings | Cmd::Keys => return Action::None,
+    }
+    Action::Live
 }
 
 /// Put another image (or nothing) in a floppy drive, writing the old one
@@ -529,11 +615,49 @@ pub fn run(
         let mut script_at = Instant::now();
         let mut last_shown = 0;
         let mut first = true;
+        let mut bar = Bar::new();
+        // The menu bar's Pause.
+        let mut pause = false;
+        // Something for the bar's user to answer, once the machine is free.
+        let mut retry: Option<Action> = None;
+        let mut asked_restart = false;
+        let mut notice: Option<Instant> = None;
         while !quit
             && !crate::pointer::quit_requested()
             && win.is_open()
             && !done.load(Ordering::Acquire)
         {
+            // The menu bar. Its dialogs block this thread, so the machine
+            // waits and lets go of all keys: minifb misses their release.
+            let mut actions = Vec::new();
+            actions.extend(retry.take());
+            let chosen = bar.poll(&mut win);
+            if let Some(cmd) = chosen {
+                mouse.release(&mut win, &mut shared.lock().unwrap());
+                match cmd {
+                    Cmd::Pick(p) => {
+                        paused.store(true, Ordering::Release);
+                        let dir = menu.folder(p).0;
+                        let file = menubar::open_file(&mut win, prompt(p), &dir, p.extensions());
+                        actions.extend(file.map(|f| menu.put(p, Some(f))));
+                    }
+                    Cmd::Keys => {
+                        paused.store(true, Ordering::Release);
+                        menubar::alert(&mut win, "Keys in the window", menubar::KEYS);
+                    }
+                    Cmd::Pause => pause = !pause,
+                    Cmd::Settings if !menu.open => {
+                        menu.show();
+                    }
+                    cmd => actions.push(command(&mut menu, cmd)),
+                }
+                blocked = win.get_keys();
+            }
+            let native = chosen.is_some() || !actions.is_empty();
+            let mut refused: Option<(String, Option<Action>)> = None;
+            if bar.closed() || native {
+                presses = crate::pointer::Presses::new();
+            }
             let all_held = win.get_keys();
             #[cfg(feature = "gamepad")]
             let pad = pads.as_mut().map(|p| p.poll());
@@ -561,7 +685,6 @@ pub fn run(
             let toggle = chord && !menu_chord || right_click || scripted == Some(b'm');
             menu_chord = chord;
             let was_open = menu.open;
-            let mut actions = Vec::new();
             if toggle {
                 if menu.open {
                     menu.try_close();
@@ -604,12 +727,15 @@ pub fn run(
                 let mut g = shared.lock().unwrap();
                 let m: &mut Machine = &mut g;
                 for a in actions {
+                    let mut again = None;
                     let r = match a {
                         Action::None | Action::Close => Ok(()),
                         Action::Floppy(i, p) => {
-                            let r = change_floppy(m, args, &mut menu, i, p);
+                            let r = change_floppy(m, args, &mut menu, i, p.clone());
                             if r.is_ok() {
                                 menu.leave();
+                            } else if menu.unconfirmed() == Some(i) {
+                                again = Some(Action::Floppy(i, p));
                             }
                             r
                         }
@@ -660,19 +786,31 @@ pub fn run(
                                 }
                                 held.clear();
                                 menu.open = false;
+                                pause = false;
                             }
                             r
                         }
                         Action::Reset => {
                             m.reset();
                             menu.open = false;
+                            pause = false;
                             Ok(())
                         }
-                        Action::Screenshot => screenshot(&shown).map(|s| menu.say(s)),
+                        Action::Screenshot => screenshot(&shown).map(|s| {
+                            if native {
+                                win.set_title(&s);
+                                notice = Some(Instant::now() + Duration::from_secs(4));
+                            }
+                            menu.say(s);
+                        }),
                         Action::Save => crate::settings::save(&args.settings, &menu.args)
                             .map(|()| {
                                 eprintln!("saved {}", args.settings.display());
                                 menu.say("Saved. Start mindset without options to use them.");
+                                if native {
+                                    win.set_title("Settings saved for the next start");
+                                    notice = Some(Instant::now() + Duration::from_secs(4));
+                                }
                             })
                             .map_err(|e| format!("{}: {e}", args.settings.display())),
                         Action::Quit => {
@@ -682,6 +820,9 @@ pub fn run(
                     };
                     if let Err(e) = r {
                         eprintln!("menu: {e}");
+                        if native {
+                            refused = Some((e.clone(), again));
+                        }
                         menu.say(e);
                     }
                 }
@@ -692,7 +833,7 @@ pub fn run(
                     blocked = all_held.clone();
                     mouse_from = Some(Instant::now() + Duration::from_millis(150));
                 }
-                paused.store(menu.pauses(), Ordering::Release);
+                paused.store(menu.pauses() || pause, Ordering::Release);
                 blocked.retain(|k| all_held.contains(k));
                 let now_held: Vec<HK> = if menu.open {
                     Vec::new()
@@ -750,6 +891,47 @@ pub fn run(
                 held = now_held;
             }
             first = false;
+            if let Some((why, again)) = refused {
+                paused.store(true, Ordering::Release);
+                match again {
+                    Some(a) => {
+                        let body = "Changes on this disk aren't saved to its image file.";
+                        if menubar::ask(&mut win, "Drop the changes?", body, "Drop Them", "Cancel")
+                        {
+                            retry = Some(a);
+                        } else {
+                            menu.forget_confirm();
+                        }
+                    }
+                    None => menubar::alert(&mut win, "That didn't work", &why),
+                }
+                blocked = win.get_keys();
+            } else if native && menu.pending() && !menu.waiting() && !menu.open && !asked_restart {
+                // Ask once for a batch of changes; the Machine menu has the
+                // restart for later.
+                asked_restart = true;
+                paused.store(true, Ordering::Release);
+                let body = "This change takes effect when the Mindset restarts. Anything \
+                    not saved in the running program is lost. Later, use Machine > \
+                    Restart to Apply Changes.";
+                if menubar::ask(
+                    &mut win,
+                    "Restart the Mindset now?",
+                    body,
+                    "Restart",
+                    "Later",
+                ) {
+                    retry = Some(Action::Restart);
+                }
+                blocked = win.get_keys();
+            }
+            if !menu.pending() {
+                asked_restart = false;
+            }
+            if notice.is_some_and(|t| Instant::now() >= t) {
+                notice = None;
+                win.set_title(mouse.title());
+            }
             if let Some(s) = new_scale {
                 let (x, y) = win.get_position();
                 let (w, factor) = open_window(s)?;
@@ -767,6 +949,7 @@ pub fn run(
             };
             win.update_with_buffer(picture, H_VIS, V_VIS)
                 .map_err(|e| e.to_string())?;
+            bar.sync(&mut win, &menu, pause);
             // minifb limits updates to one per 4 ms; a little more keeps
             // this thread from spinning between emulated frames.
             std::thread::sleep(Duration::from_millis(2));
@@ -894,6 +1077,39 @@ mod tests {
         let m = crate::build(&args).unwrap();
         let menu = Menu::new(&args, false);
         (args, m, menu)
+    }
+
+    #[test]
+    fn menu_bar_commands() {
+        let dir = folder("bar");
+        let (mut args, mut m, mut menu) = setup(&dir, &[]);
+        // Live settings, and ones that wait for a restart.
+        assert!(matches!(command(&mut menu, Cmd::Volume(25)), Action::Live));
+        assert!(menu.args.volume == 25 && !menu.pending());
+        command(&mut menu, Cmd::Ram(Some(384)));
+        assert!(menu.pending());
+        command(&mut menu, Cmd::Ram(None));
+        assert!(!menu.pending());
+        // RS-232: fitting the module needs the restart, its cable doesn't.
+        command(&mut menu, Cmd::Cable(Cable::Nothing));
+        assert!(menu.pending());
+        restart(&mut m, &mut args, &mut menu, &mut None).unwrap();
+        command(&mut menu, Cmd::Cable(Cable::Loopback));
+        assert!(!menu.pending() && menu.args.rs232.as_deref() == Some("loopback"));
+        // Ejecting a changed floppy is refused once, then done.
+        let fl = dir.join("a.img");
+        std::fs::write(&fl, vec![1u8; 368_640]).unwrap();
+        let a = menu.put(Pick::Floppy(0), Some(fl));
+        let Action::Floppy(0, p) = a else { panic!() };
+        change_floppy(&mut m, &mut args, &mut menu, 0, p).unwrap();
+        write_to(&mut m, 0);
+        let a = command(&mut menu, Cmd::Clear(Pick::Floppy(0)));
+        assert!(matches!(a, Action::Floppy(0, None)));
+        assert!(change_floppy(&mut m, &mut args, &mut menu, 0, None).is_err());
+        assert_eq!(menu.unconfirmed(), Some(0));
+        change_floppy(&mut m, &mut args, &mut menu, 0, None).unwrap();
+        assert!(menu.current(Pick::Floppy(0)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn write_to(m: &mut Machine, drive: usize) {

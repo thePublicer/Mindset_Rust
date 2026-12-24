@@ -15,6 +15,8 @@ mod gamepad;
 #[cfg(feature = "window")]
 mod menu;
 #[cfg(feature = "window")]
+mod menubar;
+#[cfg(feature = "window")]
 mod pointer;
 mod serial;
 #[cfg_attr(not(feature = "window"), allow(dead_code))]

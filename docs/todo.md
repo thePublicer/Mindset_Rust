@@ -55,7 +55,7 @@ Measurements or recordings would settle these; until then the values are fitted 
 
 ## Window and host
 
-- [ ] **Linux and Windows play-test**: window, sound, mouse capture (X11 and XWayland) and gamepads.
+- [ ] **Linux and Windows play-test**: window, the Windows menu bar and file dialogs, sound, mouse capture (X11 and XWayland) and gamepads.
 - [ ] **`--hd-ram` in the window**, including a reset: only tested headless.
 - [ ] Save states (the machine is deterministic, so they would also make good test fixtures)
 - [ ] Video recording with sound

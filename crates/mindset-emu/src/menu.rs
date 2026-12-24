@@ -40,7 +40,7 @@ pub enum Key {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page {
+pub enum Page {
     Main,
     Display,
     Input,
@@ -52,7 +52,7 @@ enum Page {
 
 /// What a file is being chosen for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pick {
+pub enum Pick {
     Floppy(usize),
     Genlock,
     Bios,
@@ -62,8 +62,19 @@ enum Pick {
     CartHi(usize),
 }
 
+impl Pick {
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Pick::Floppy(_) => &["imd", "img", "ima", "dsk"],
+            Pick::Genlock => &["png", "rgb", "rgb24", "raw"],
+            Pick::Hd => &["hdv", "img", "hda", "dsk"],
+            _ => &["rom", "bin"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Item {
+pub enum Item {
     Resume,
     Open(Page),
     KeepFloppies,
@@ -227,8 +238,43 @@ impl Menu {
         self.tcp_port = serial::port(args).unwrap_or(self.tcp_port);
     }
 
-    fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         hardware(&self.args) != self.applied
+    }
+
+    /// No machine to run yet.
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// The port offered for the RS-232 TCP server.
+    pub fn tcp_port(&self) -> u16 {
+        self.tcp_port
+    }
+
+    /// The drive whose unsaved changes the last refusal was about.
+    pub fn unconfirmed(&self) -> Option<usize> {
+        self.confirm
+    }
+
+    pub fn forget_confirm(&mut self) {
+        self.confirm = None;
+    }
+
+    /// The name of the file in this slot.
+    pub fn current(&self, pick: Pick) -> Option<String> {
+        let a = &self.args;
+        let p = match pick {
+            Pick::Floppy(i) => &a.floppy[i],
+            Pick::Genlock => return a.genlock.as_deref().map(|g| name_of(Path::new(g))),
+            Pick::Bios if a.bios.is_none() => &a.rom_dir,
+            Pick::Bios => &a.bios,
+            Pick::Hd => &a.hd,
+            Pick::Cart(i) => &a.cart[i].rom,
+            Pick::CartLo(i) => &a.cart[i].lo,
+            Pick::CartHi(i) => &a.cart[i].hi,
+        };
+        p.as_deref().map(name_of)
     }
 
     fn go(&mut self, page: Page, sel: usize) {
@@ -587,7 +633,7 @@ impl Menu {
     }
 
     /// Step a setting's value (`wrap` from the last back to the first).
-    fn change(&mut self, item: Item, dir: i32, wrap: bool) -> Action {
+    pub fn change(&mut self, item: Item, dir: i32, wrap: bool) -> Action {
         self.message.clear();
         let a = &mut self.args;
         let live = match item {
@@ -704,6 +750,18 @@ impl Menu {
         let Page::Files(pick) = self.page else {
             return Action::None;
         };
+        let action = self.put(pick, path);
+        if !matches!(action, Action::Floppy(..) | Action::Genlock(_)) {
+            self.leave();
+            if self.pending() && !self.waiting {
+                self.say("Takes effect when the machine restarts.");
+            }
+        }
+        action
+    }
+
+    /// Put a file (or nothing) in a slot.
+    pub fn put(&mut self, pick: Pick, path: Option<PathBuf>) -> Action {
         let a = &mut self.args;
         match pick {
             Pick::Floppy(i) => return Action::Floppy(i, path),
@@ -712,7 +770,6 @@ impl Menu {
                 a.bios = path;
                 a.rom_dir = None;
                 if self.waiting {
-                    self.leave();
                     return Action::Restart;
                 }
             }
@@ -730,15 +787,20 @@ impl Menu {
                 a.cart[i].rom = None;
             }
         }
-        self.leave();
-        if self.pending() {
-            self.say("Takes effect when the machine restarts.");
-        }
         Action::None
     }
 
     /// Open the file list where the current file is.
     fn browse(&mut self, pick: Pick) {
+        let (dir, cur) = self.folder(pick);
+        self.list(dir, pick);
+        if let Some(p) = cur.and_then(|p| std::path::absolute(p).ok()) {
+            self.select_path(&p);
+        }
+    }
+
+    /// The folder to choose this file from, and the one there is now.
+    pub fn folder(&self, pick: Pick) -> (PathBuf, Option<PathBuf>) {
         let a = &self.args;
         let cart = |i: usize| {
             let c = &a.cart[i];
@@ -775,10 +837,7 @@ impl Menu {
             })
             .next()
             .unwrap_or_else(settings::start_dir);
-        self.list(dir, pick);
-        if let Some(p) = cur.and_then(|p| std::path::absolute(p).ok()) {
-            self.select_path(&p);
-        }
+        (dir, cur)
     }
 
     fn select_path(&mut self, p: &Path) {
@@ -792,12 +851,7 @@ impl Menu {
     }
 
     fn list(&mut self, dir: PathBuf, pick: Pick) {
-        let ext: &[&str] = match pick {
-            Pick::Floppy(_) => &["imd", "img", "ima", "dsk"],
-            Pick::Genlock => &["png", "rgb", "rgb24", "raw"],
-            Pick::Hd => &["hdv", "img", "hda", "dsk"],
-            _ => &["rom", "bin"],
-        };
+        let ext = pick.extensions();
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(e) => return self.say(format!("{}: {e}", name_of(&dir))),

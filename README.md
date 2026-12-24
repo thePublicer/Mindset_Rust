@@ -59,8 +59,14 @@ ROMs are not included (see `roms/README.md`).
 ./target/release/mindset --bios boot.rom --floppy-a dos.imd --scale 2
 ```
 
-In the window, right-click or press Ctrl+Shift+M for the settings menu (use the keys while the
-Mindset has the mouse). It pauses the machine and changes floppies, window size, RGB or composite
+On macOS and Windows the menu bar (File, Machine, View, Sound, Input) changes disks, ROMs,
+cartridges and every setting, with the system's own file dialogs; it asks before a change that needs
+the Mindset restarted and before it drops unsaved floppy changes. On macOS, Cmd+O and Cmd+Shift+O put
+in floppies A and B, Cmd+E and Cmd+Shift+E eject them, Cmd+P pauses, and Cmd+1, 2 and 4 set the window
+size. Windows has no shortcuts, because Mindset software uses Ctrl and Alt itself.
+
+The same settings are in a menu drawn in the window, which is the only one on Linux: right-click or
+press Ctrl+Shift+M (use the keys while the Mindset has the mouse). It pauses the machine and changes floppies, window size, RGB or composite
 picture, volume, genlock picture or video, mouse port and ghost keys at once; the system ROM,
 memory, stereo module, hard disk, RAM disk, RS-232 module and cartridges take effect with "Restart
 with these settings". With the RS-232 module fitted, its cable (nothing, loopback plug or a TCP

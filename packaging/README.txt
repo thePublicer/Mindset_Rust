@@ -2,9 +2,9 @@ Mindset - an emulator of the 1984 Mindset computer
 https://github.com/thePublicer/Mindset_Rust
 
 The first start asks for the system ROM (a 38 KB or 70 KB boot.rom; not
-included) and remembers it. Right-click in the window, or press Ctrl+Shift+M,
-for the menu: floppies, hard disk, cartridges, display and sound. "Save
-settings" there keeps your choices for the next start.
+included) and remembers it. Use the menu bar (macOS, Windows), or right-click
+in the window or press Ctrl+Shift+M, for floppies, hard disk, cartridges,
+display and sound. "Save Settings" keeps your choices for the next start.
 
 macOS: move Mindset.app to Applications. It is not notarized by Apple, so the
   first time macOS refuses to open it: allow it in System Settings > Privacy &
