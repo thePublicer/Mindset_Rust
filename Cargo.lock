@@ -441,7 +441,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "i186"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "iana-time-zone"
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "mcs48"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "memchr"
@@ -654,7 +654,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mindset"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "i186",
  "mcs48",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "mindset-emu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cpal",
