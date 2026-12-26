@@ -101,9 +101,12 @@ pub struct Board {
     gcp_fb: bool,
     /// CPU frame-buffer accesses that waited for the GCP (statistics).
     pub gcp_fb_waits: u64,
-    /// CPU clocks the GCP held the 80186 off its bus (HOLD), charged to
-    /// the CPU's current step.
-    stall: u32,
+    /// When the last GCP command started (TU).
+    gcp_started_at: u64,
+    /// CPU clocks that command holds the 80186 off its bus (HOLD), and how
+    /// many of them the CPU has been charged so far.
+    hold: u32,
+    held: u32,
     /// Fractional CPU frame-buffer wait for the display read processor
     /// carried to the next access (TU).
     rp_acc: u64,
@@ -164,7 +167,9 @@ impl Board {
             gcp_done_at: 0,
             gcp_fb: false,
             gcp_fb_waits: 0,
-            stall: 0,
+            gcp_started_at: 0,
+            hold: 0,
+            held: 0,
             rp_acc: 0,
             rp_cpu_clocks: 0,
             rp_gcp_clocks: 0,
@@ -175,6 +180,8 @@ impl Board {
 
     pub fn reset(&mut self) {
         self.gcp.reset();
+        self.hold = 0;
+        self.held = 0;
         self.vdp.reset();
         self.iotrap.reset();
         self.fdc.reset();
@@ -574,7 +581,11 @@ impl Board {
                 // through the 80186's bus, so the arbiter holds the CPU
                 // (HOLD/HLDA) for it; frame-buffer accesses share the
                 // graphics bus with the CPU cycle by cycle (`mem_wait`).
-                self.stall += sys_ops * GCP_CLOCKS_PER_OP;
+                // `take_stall` spreads the holds over the command. What's
+                // left of the previous one is added.
+                self.gcp_started_at = self.now;
+                self.hold = self.hold - self.held + sys_ops * GCP_CLOCKS_PER_OP;
+                self.held = 0;
                 self.gcp_fb = fb_ops > 0;
                 // The display read processor takes its share of the
                 // graphics bus while the command runs: each GCP
@@ -723,7 +734,22 @@ impl Bus for Board {
     }
 
     fn take_stall(&mut self) -> u32 {
-        std::mem::take(&mut self.stall)
+        if self.held == self.hold {
+            return 0;
+        }
+        let due = if self.now < self.gcp_done_at {
+            let (t, len) = (
+                self.now - self.gcp_started_at,
+                self.gcp_done_at - self.gcp_started_at,
+            );
+            (self.hold as u64 * t / len) as u32
+        } else {
+            self.hold
+        };
+        // The end can move (`mem_wait`), so there can be nothing to charge.
+        let clocks = due.saturating_sub(self.held);
+        self.held += clocks;
+        clocks
     }
 
     /// TEST is the inverted GCP BUSY pin: WAIT holds until the GCP is done.
@@ -842,13 +868,21 @@ mod tests {
         let mut b = Board::new();
         setup_blit(&mut b, 0x20000); // source in system RAM
         b.io_wr(0x8300, WORD, 0);
-        // Two source words come through the 80186's bus: HOLD.
-        assert_eq!(b.take_stall(), 2 * GCP_CLOCKS_PER_OP);
+        // Two source words come through the 80186's bus: HOLD, spread over
+        // the command.
+        assert_eq!(b.take_stall(), 0);
         assert!(b.gcp.busy());
+        b.now = b.gcp_done_at / 2;
+        assert_eq!(b.take_stall(), GCP_CLOCKS_PER_OP);
+        assert_eq!(b.take_stall(), 0);
+        b.now = b.gcp_done_at;
+        assert_eq!(b.take_stall(), GCP_CLOCKS_PER_OP);
+        assert_eq!(b.take_stall(), 0);
 
         let mut b = Board::new();
         setup_blit(&mut b, 0xBB000); // source in VRAM
         b.io_wr(0x8300, WORD, 0);
+        b.now = b.gcp_done_at;
         assert_eq!(b.take_stall(), 0);
     }
 

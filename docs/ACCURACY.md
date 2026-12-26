@@ -227,14 +227,21 @@ Bus contention follows the "Synchronization and Arbitration" sheet: an arbiter (
 PAL10H8, U23) grants the graphics bus cycle by cycle to the display read processor, the 80186 and
 the GCP, and when the GCP addresses anything outside the frame buffer ("RHB FB SEL" low) the PAL
 raises the 80186's HOLD and waits for HLDA. Modelled: each GCP access outside the frame buffer
-(system RAM, ROM, cartridges) costs the CPU one GCP cycle (charged when the command starts, not
-spread over it); each CPU data access to the frame buffer while a frame-buffer command runs waits
+(system RAM, ROM, cartridges) costs the CPU one GCP cycle, spread evenly over the command; each CPU data access to the frame buffer while a frame-buffer command runs waits
 one GCP cycle and pushes the GCP's completion back by as much. Not modelled: the PAL's priorities
 (its equations are not on the sheet), the HOLD/HLDA handshake time, and code fetches from the
 frame buffer. Effect on top of concurrency: the DOS boot -154
 instructions (2,242 CPU frame-buffer waits), SAMPLE2 -0.03% (279,071 waits), SATURN -0.5%
 (431,180 waits), AT.BAS 87 collision checks in 12,000 frames; Vyper's tempo unchanged. The
 headless summary line prints the wait count.
+
+WAIT takes interrupts while it holds, as on the chip, and they return to the WAIT: the hold runs in
+steps of 16 clocks (`WAIT_STEP`). It used to be one step for the rest of the GCP command, and the
+CPU's HOLD clocks were one lump at the command's start, so for up to ~17 ms no interrupt was taken.
+The keyboard sends a byte every 4 ms and the System 8042 doesn't keep them, so scan codes and
+joystick packets got lost: Doom8088, which copies its screen from system RAM with the GCP, missed 11
+of 90 joystick presses in its menu, now 0 of 90. Effect: the DOS boot +185 instructions, SATURN
+-0.01%, AT.BAS -0.03%, `BLT` -0.16%, Doom8088's speed -0.1 to -0.2%; Vyper's tempo unchanged.
 
 The display read processor (U42, socketed, the third arbiter client: "+RP BRQ"/"+RP BGT") drives
 the colour DAC directly with no external line buffer, so it fetches over the graphics bus while it

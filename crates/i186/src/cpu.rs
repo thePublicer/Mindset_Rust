@@ -40,6 +40,8 @@ pub const DS: usize = 3;
 
 /// Clocks for a hardware interrupt acknowledge + vector sequence.
 const IRQ_CLOCKS: u32 = 42;
+/// The longest a WAIT holds before it looks for an interrupt again.
+const WAIT_STEP: u32 = 16;
 
 /// Bus context for one step: the external bus plus the on-chip PCB,
 /// which intercepts accesses to its relocatable 256-byte window.
@@ -247,6 +249,8 @@ pub struct Cpu {
     seg_ovr: Option<usize>,
     rep: u8,
     rep_active: bool,
+    /// A WAIT instruction is holding for the TEST pin (IP points at it).
+    waiting: bool,
     start_ip: u16,
     /// Count of executed instructions (statistics / tracing).
     pub instructions: u64,
@@ -285,6 +289,7 @@ impl Cpu {
             seg_ovr: None,
             rep: 0,
             rep_active: false,
+            waiting: false,
             start_ip: 0,
             instructions: 0,
             prefetch_model: true,
@@ -305,6 +310,7 @@ impl Cpu {
         self.halted = false;
         self.inhibit = false;
         self.rep_active = false;
+        self.waiting = false;
         self.queue = 0;
         self.dma_bus = 0;
         self.partial = 0;
@@ -713,6 +719,7 @@ impl Cpu {
             if let Some(vec) = s.pcb.ack() {
                 self.halted = false;
                 self.rep_active = false;
+                self.waiting = false;
                 self.interrupt(&mut s, vec);
                 // The acknowledge needs the bus: it follows any DMA.
                 let c = IRQ_CLOCKS + s.extra + std::mem::take(&mut self.dma_bus);
@@ -730,7 +737,7 @@ impl Cpu {
             return 4;
         }
         let trap = self.f(TF);
-        let cont = self.rep_active;
+        let cont = self.rep_active || self.waiting;
         let (ip0, cs0) = (self.ip, self.sregs[CS]);
         let mut flushed = false;
         let mut c = match self.exec(&mut s) {
@@ -742,8 +749,10 @@ impl Cpu {
                 50
             }
         };
-        self.instructions += 1;
-        if trap && !self.rep_active {
+        if !self.waiting {
+            self.instructions += 1;
+        }
+        if trap && !self.rep_active && !self.waiting {
             self.interrupt(&mut s, 1);
             c += 45;
             flushed = true;
@@ -753,6 +762,7 @@ impl Cpu {
             // A repeated string instruction is decoded once.
             let used = if cont { 0 } else { s.fetched };
             let jumped = !self.rep_active
+                && !self.waiting
                 && (self.sregs[CS] != cs0 || self.ip != ip0.wrapping_add(s.fetched as u16));
             c += self.biu(used, c, s.cycles);
             if flushed || jumped {
@@ -1238,8 +1248,19 @@ impl Cpu {
                 self.ip = ip;
                 Ok(23)
             }
-            // WAIT: 6 clocks, then hold until TEST is low.
-            0x9B => Ok(6 + s.bus.test_wait()),
+            // WAIT: 6 clocks, then hold until TEST is low. The hold is cut
+            // into steps, so an interrupt is taken during it; it returns to
+            // the WAIT.
+            0x9B => {
+                let hold = s.bus.test_wait();
+                self.waiting = hold > WAIT_STEP;
+                if self.waiting {
+                    self.ip = self.ip.wrapping_sub(1);
+                    Ok(WAIT_STEP)
+                } else {
+                    Ok(6 + hold)
+                }
+            }
             0x9C => {
                 let f = self.flags;
                 self.push(s, f);
@@ -1955,7 +1976,9 @@ mod tests {
             self.ram.io_write(p, s, d)
         }
         fn test_wait(&mut self) -> u32 {
-            std::mem::take(&mut self.busy)
+            let hold = self.busy;
+            self.busy -= hold.min(WAIT_STEP);
+            hold
         }
     }
 
@@ -2099,8 +2122,47 @@ mod tests {
         chip.cpu.prefetch_model = false;
         chip.cpu.sregs = [0, 0x0100, 0, 0];
         chip.cpu.ip = 0;
-        assert_eq!(chip.step(&mut bus), 6 + 100);
+        let mut clocks = 0;
+        while chip.cpu.ip == 0 {
+            clocks += chip.step(&mut bus);
+        }
+        assert_eq!(clocks, 6 + 100);
+        assert_eq!(chip.cpu.instructions, 1);
         assert_eq!(chip.step(&mut bus), 6, "TEST low: no hold");
+    }
+
+    #[test]
+    fn wait_takes_interrupts() {
+        let mut bus = Busy {
+            ram: Ram {
+                mem: vec![0; 0x100000],
+                io: vec![],
+            },
+            busy: 1000,
+        };
+        bus.ram.mem[0x1000] = 0x9B; // wait
+        bus.ram.mem[0x2000] = 0xCF; // iret
+        bus.ram.mem[0x0F * 4 + 1] = 0x20; // INT3: 0000:2000
+        let mut chip = I186::new();
+        chip.cpu.sregs = [0, 0x0100, 0, 0];
+        chip.cpu.ip = 0;
+        chip.cpu.regs[SP] = 0x8000;
+        chip.cpu.set_flags(IF);
+        chip.pcb.write(0x1F, crate::bus::WORD, 0x0007); // INT3 on, edge
+        for _ in 0..4 {
+            chip.step(&mut bus);
+        }
+        assert_eq!(chip.cpu.ip, 0, "still waiting");
+        chip.pcb.set_int(3, true);
+        chip.step(&mut bus);
+        assert_eq!(chip.cpu.pc(), 0x2000, "taken during the WAIT");
+        assert!(bus.busy > 0);
+        chip.step(&mut bus);
+        assert_eq!(chip.cpu.pc(), 0x1000, "returns to the WAIT");
+        while chip.cpu.ip == 0 {
+            chip.step(&mut bus);
+        }
+        assert_eq!(bus.busy, 0);
     }
 
     impl Bus for Ram {
