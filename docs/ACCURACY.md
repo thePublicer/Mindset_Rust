@@ -458,8 +458,8 @@ The FDC model used to start a sector's data 32 us after the command. Now the dis
 Sectors sit on the track in the IBM MFM layout: 146 bytes from the index pulse to the first ID
 field (gap 4a, sync, index mark, gap 1), then one sector every 654 bytes (ID field 22, gap 2 22,
 data sync and mark 16, 512 data bytes, CRC 2, gap 3 80, the PC's GPL), packed closer on tracks
-with more sectors than fit (Vyper's 11-sector track 0). Sectors are in numerical order, since
-images do not record the interleave; GW-BASIC's key sector (R=90h on track 40) is the only one
+with more sectors than fit (Vyper's 11-sector track 0). Sectors are in numerical order (the
+interleave an IMD file records is only used for the disks in "Mixed sector sizes" below); GW-BASIC's key sector (R=90h on track 40) is the only one
 on its track. So:
 
 - READ/WRITE DATA wait for the sector's ID field to come round, then its data (up to 200 ms; 100
@@ -556,6 +556,26 @@ IMD images used to be mounted write-protected, because the emulator does not wri
 back. IMD records no write-protect tab, so programs that save to their disk got "Write protect
 error". Now an IMD disk takes writes in memory; they are lost on exit (`--save-disks` says
 "not saved" for it). Convert to a raw image to keep changes.
+
+## Mixed sector sizes
+
+A disk image used to be flattened to 512-byte sectors numbered from 1, so an IMD file with anything
+else lost those sectors. Now an IMD image with a sector that has no place in that layout (another
+size, a number outside the track's range, or an ID field naming another cylinder or head) is kept
+track by track (`Disk::tracks`): each sector's C, H, R, N and data, in the order the file records.
+Loading prints ", mixed sectors" for it. All other images, Vyper, Chess and the GW-BASIC key disk
+among them, stay flat and behave as before (DOS boot still 13,804,866 instructions).
+
+On such a disk READ/WRITE DATA look for the whole ID field, size included (else No Data, with Wrong
+Cylinder if an ID on the track names another one), the head select line picks the side whatever the
+ID's H says, READ ID returns the recorded ID, a track without sectors gives Missing Address Mark,
+and FORMAT TRACK replaces the track with whatever it is given. Sectors have standard gaps, shrunk
+to fit. Not modelled: IMD's deleted-data and CRC-error marks (read as good data), SK, and DTL for
+N = 0. Raw images and flat disks still hold 512-byte sectors only, also after a FORMAT with others.
+
+Microsoft Flight Simulator 2.1 and 2.12 use this: 512-byte sectors on track 0, then five 1024-byte
+ones numbered 101-105. Both now load through the BIOS's INT 13h (1.07 and 2.10) to their first
+question, and stop there because they replace INT 0Fh, the Mindset's keyboard interrupt.
 
 ## mindset360.imd demos
 

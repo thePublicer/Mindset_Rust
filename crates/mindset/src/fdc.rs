@@ -62,7 +62,21 @@ const SPIN_UP: u64 = 500 * MS;
 /// Most step pulses RECALIBRATE issues before giving up.
 const RECAL_STEPS: u8 = 77;
 
-/// A mounted disk image, flattened to 512-byte sectors.
+/// Largest sector an IMD image can hold (N = 6).
+const MAX_SECTOR: usize = 8192;
+
+/// One sector of a [`Disk::tracks`] track: its ID field and its data.
+#[derive(Clone, Debug)]
+pub struct Sector {
+    pub c: u8,
+    pub h: u8,
+    pub r: u8,
+    pub n: u8,
+    pub data: Vec<u8>,
+}
+
+/// A mounted disk image, flattened to 512-byte sectors, or (`tracks`) kept
+/// track by track.
 #[derive(Clone)]
 pub struct Disk {
     pub data: Vec<u8>,
@@ -78,6 +92,10 @@ pub struct Disk {
     /// Decoded from an IMD file: writes go to memory only (IMD files are
     /// not written back).
     pub imd: bool,
+    /// For an IMD image that does not fit the flat layout (other sector
+    /// sizes, odd sector numbers or ID fields): the sectors of each track,
+    /// cylinder by cylinder, in their order on the disk. `data` is empty.
+    pub tracks: Option<Vec<Vec<Sector>>>,
 }
 
 impl Disk {
@@ -109,6 +127,7 @@ impl Disk {
             write_protect: false,
             dirty: false,
             imd: false,
+            tracks: None,
         }
     }
 
@@ -122,6 +141,10 @@ impl Disk {
             cyl: u8,
             head: u8,
             sec: u8,
+            /// Cylinder and head in the ID field.
+            id_c: u8,
+            id_h: u8,
+            n: u8,
             data: Vec<u8>,
         }
         let mut secs = Vec::new();
@@ -134,18 +157,36 @@ impl Disk {
             let ssize = imd[pos + 4];
             pos += 5;
             let head = hb & 0x3F;
-            let sec_bytes = if ssize <= 6 { 128usize << ssize } else { 512 };
-            if pos + nsec > imd.len() {
-                break;
-            }
-            let smap = imd[pos..pos + nsec].to_vec();
-            pos += nsec;
-            if hb & 0x80 != 0 {
-                pos += nsec;
-            }
-            if hb & 0x40 != 0 {
-                pos += nsec;
-            }
+            // Sector numbers, then the optional cylinder, head and (size
+            // code FFh: 16-bit byte counts) size maps.
+            let mut map = |len: usize| {
+                let m = imd.get(pos..pos + len).map(<[u8]>::to_vec);
+                pos += len;
+                m
+            };
+            let Some(smap) = map(nsec) else { break };
+            let cmap = if hb & 0x80 != 0 {
+                map(nsec)?
+            } else {
+                vec![cyl; nsec]
+            };
+            let hmap = if hb & 0x40 != 0 {
+                map(nsec)?
+            } else {
+                vec![head; nsec]
+            };
+            let sizes: Vec<u8> = match ssize {
+                0..=6 => vec![ssize; nsec],
+                0xFF => map(2 * nsec)?
+                    .chunks(2)
+                    .map(|b| {
+                        let len = u16::from_le_bytes([b[0], b[1]]);
+                        let ok = len.is_power_of_two() && (128..=8192).contains(&len);
+                        ok.then(|| len.trailing_zeros() as u8 - 7)
+                    })
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            };
             if nsec >= 8 {
                 max_cyl = max_cyl.max(cyl);
                 max_head = max_head.max(head);
@@ -155,10 +196,11 @@ impl Disk {
             } else if nsec >= 8 {
                 other_spt = other_spt.max(nsec as u8);
             }
-            if cyl == 40 && head < 2 && nsec == 1 && smap[0] == 0x90 && sec_bytes == 512 {
+            if cyl == 40 && head < 2 && nsec == 1 && smap[0] == 0x90 && sizes[0] == 2 {
                 has_key = true;
             }
-            for &id in smap.iter() {
+            for (i, &id) in smap.iter().enumerate() {
+                let sec_bytes = 128usize << sizes[i];
                 if pos >= imd.len() {
                     break;
                 }
@@ -184,6 +226,9 @@ impl Disk {
                     cyl,
                     head,
                     sec: id,
+                    id_c: cmap[i],
+                    id_h: hmap[i],
+                    n: sizes[i],
                     data: buf,
                 });
             }
@@ -204,7 +249,10 @@ impl Disk {
         let total =
             cyls as usize * heads as usize * spt as usize + vyper as usize + 2 * key as usize;
         let mut raw = vec![0xF6u8; total * 512];
+        // Set when a sector has no place in the flat layout.
+        let mut odd = false;
         for s in &secs {
+            odd |= s.n != 2 || s.id_c != s.cyl || s.id_h != s.head;
             if key && s.cyl == 40 && s.head < 2 && s.sec == 0x90 {
                 let dst = (720 + s.head as usize) * 512;
                 let n = s.data.len().min(512);
@@ -212,6 +260,7 @@ impl Disk {
                 continue;
             }
             if s.sec == 0 || s.cyl >= cyls || s.head >= heads {
+                odd |= s.sec == 0;
                 continue;
             }
             let track = s.cyl as usize * heads as usize + s.head as usize;
@@ -230,6 +279,7 @@ impl Disk {
                 id as usize - 1
             };
             if ofs >= max {
+                odd = true;
                 continue;
             }
             let mut lba = track * spt as usize + ofs;
@@ -241,6 +291,38 @@ impl Disk {
             if dst + n <= raw.len() {
                 raw[dst..dst + n].copy_from_slice(&s.data[..n]);
             }
+        }
+        if odd {
+            let last = secs.iter().map(|s| s.cyl).max().unwrap_or(0);
+            let heads = if secs.iter().any(|s| s.head == 1) {
+                2
+            } else {
+                1
+            };
+            let mut tracks = vec![Vec::new(); (last as usize + 1) * heads as usize];
+            for s in secs {
+                if s.head < heads {
+                    tracks[s.cyl as usize * heads as usize + s.head as usize].push(Sector {
+                        c: s.id_c,
+                        h: s.id_h,
+                        r: s.sec,
+                        n: s.n,
+                        data: s.data,
+                    });
+                }
+            }
+            return Some(Disk {
+                data: Vec::new(),
+                cyls: last + 1,
+                heads,
+                spt: tracks.iter().map(Vec::len).max().unwrap_or(0) as u8,
+                trk0_spt10: false,
+                trk40_key: false,
+                write_protect: false,
+                dirty: false,
+                imd: true,
+                tracks: Some(tracks),
+            });
         }
         Some(Disk {
             data: raw,
@@ -254,6 +336,7 @@ impl Disk {
             write_protect: false,
             dirty: false,
             imd: true,
+            tracks: None,
         })
     }
 
@@ -263,6 +346,42 @@ impl Disk {
             return Ok(disk);
         }
         Ok(Disk::from_raw(d))
+    }
+
+    /// The sectors on a track of a disk kept track by track (none if it
+    /// was never formatted); None for a flat image.
+    fn track(&self, c: u8, h: u8) -> Option<&[Sector]> {
+        let t = self.tracks.as_ref()?;
+        let i = c as usize * self.heads as usize + h as usize;
+        Some(match t.get(i) {
+            Some(t) if h < self.heads => t,
+            _ => &[],
+        })
+    }
+
+    /// FORMAT TRACK's next sector on a disk kept track by track; the
+    /// `first` replaces what the track held.
+    fn format_sector(&mut self, cyl: u8, head: u8, first: bool, s: Sector) {
+        let heads = self.heads as usize;
+        let Some(t) = self.tracks.as_mut() else {
+            return;
+        };
+        if head as usize >= heads {
+            return;
+        }
+        let i = cyl as usize * heads + head as usize;
+        if i >= t.len() {
+            t.resize((cyl as usize + 1) * heads, Vec::new());
+        }
+        if first {
+            t[i].clear();
+        }
+        let len = |s: &Sector| ID_TO_DATA + s.data.len() as u64 + 2;
+        // What does not fit before the index pulse is lost.
+        if t[i].iter().map(len).sum::<u64>() + len(&s) <= TRACK_BYTES - INDEX_GAP {
+            t[i].push(s);
+        }
+        self.dirty = true;
     }
 
     fn sec_valid(&self, c: u8, h: u8, r: u8) -> bool {
@@ -368,7 +487,9 @@ pub struct Fdc {
     fmt_fill: u8,
     fmt_idx: u8,
     fmt_pos: u8,
-    buf: [u8; 512],
+    /// The sector being transferred on a disk kept track by track.
+    cur_sec: usize,
+    buf: [u8; MAX_SECTOR],
 
     now: u64,
     reset_at: Option<u64>,
@@ -439,7 +560,8 @@ impl Fdc {
             fmt_fill: 0xF6,
             fmt_idx: 0,
             fmt_pos: 0,
-            buf: [0; 512],
+            cur_sec: 0,
+            buf: [0; MAX_SECTOR],
             now: 0,
             reset_at: None,
             seek_at: None,
@@ -602,7 +724,7 @@ impl Fdc {
         if self.st == St::RdXfer && !self.non_dma {
             self.read_byte(tc)
         } else {
-            self.buf[self.byte_i & 511]
+            self.buf[self.byte_i & (MAX_SECTOR - 1)]
         }
     }
 
@@ -632,7 +754,7 @@ impl Fdc {
                 v
             }
             St::RdXfer if self.non_dma => self.read_byte(false),
-            _ => self.buf[self.byte_i & 511],
+            _ => self.buf[self.byte_i & (MAX_SECTOR - 1)],
         }
     }
 
@@ -758,12 +880,75 @@ impl Fdc {
     /// Sector pitch for a track of `n` sectors (standard gaps, shrunk to
     /// fit when there are more sectors than a standard track holds).
     fn pitch(n: u8) -> u64 {
-        SECTOR_PITCH.min((TRACK_BYTES - INDEX_GAP) / n.max(1) as u64)
+        Self::pitch_of(n, 512)
+    }
+
+    /// The same for sectors of `len` bytes.
+    fn pitch_of(n: u8, len: u64) -> u64 {
+        (SECTOR_PITCH - 512 + len).min((TRACK_BYTES - INDEX_GAP) / n.max(1) as u64)
+    }
+
+    /// Byte offset from the index pulse of each ID field on a track of a
+    /// disk kept track by track: standard gaps, shrunk to fit; evenly
+    /// spaced if the sectors alone are more than a turn.
+    fn id_offsets(track: &[Sector]) -> Vec<u64> {
+        let room = TRACK_BYTES - INDEX_GAP;
+        let n = track.len().max(1) as u64;
+        let used: u64 = track
+            .iter()
+            .map(|s| ID_TO_DATA + s.data.len() as u64 + 2)
+            .sum();
+        let gap = (room.saturating_sub(used) / n).min(80);
+        let mut at = INDEX_GAP;
+        (0..n)
+            .zip(track)
+            .map(|(i, s)| {
+                if used > room {
+                    return INDEX_GAP + i * room / n;
+                }
+                let ofs = at;
+                at += ID_TO_DATA + s.data.len() as u64 + 2 + gap;
+                ofs
+            })
+            .collect()
+    }
+
+    /// On a disk kept track by track: the next sector to come round whose
+    /// ID field is `cur_c/h/r/n`, as its place on the track and the time of
+    /// its ID field; else ST2 (Wrong Cylinder if an ID names another one).
+    fn find(&self) -> Result<(usize, u64), u8> {
+        let track = self
+            .disk(self.cur_us)
+            .and_then(|d| d.track(self.pcn[self.cur_us as usize & 3], self.cur_hd))
+            .unwrap_or(&[]);
+        let id = (self.cur_c, self.cur_h, self.cur_r, self.cur_n);
+        track
+            .iter()
+            .zip(Self::id_offsets(track))
+            .enumerate()
+            .filter(|(_, (s, _))| (s.c, s.h, s.r, s.n) == id)
+            .map(|(i, (_, ofs))| (i, Self::time_at(self.origin(), ofs)))
+            .min_by_key(|&(_, at)| at)
+            .ok_or(if track.iter().any(|s| s.c != self.cur_c) {
+                0x10
+            } else {
+                0
+            })
+    }
+
+    /// Start on the sector `find` gave.
+    fn begin_sector(&mut self, i: usize, id_at: u64) {
+        self.cur_sec = i;
+        self.byte_i = 0;
+        if self.st == St::RdXfer {
+            self.load_sector();
+        }
+        self.byte_ready_at = id_at + (ID_TO_DATA + 1) * BYTE_TIME;
     }
 
     /// Sectors on track (c, h) of drive `us` and the physical slot of
-    /// sector `r` (sectors are laid out in order, no interleave: images
-    /// do not record one).
+    /// sector `r` (a flat image's sectors are laid out in order, without
+    /// the interleave an IMD file may record).
     fn layout(&self, us: u8, c: u8, h: u8) -> u8 {
         match self.disk(us) {
             Some(d) if d.trk40_key && c == 40 => 1,
@@ -890,6 +1075,21 @@ impl Fdc {
                 }
                 self.start_search(us);
                 let pcn = self.pcn[us as usize];
+                if let Some(track) = self.disk(us).and_then(|d| d.track(pcn, hd)) {
+                    // The next ID field to pass the head, as recorded.
+                    let next = track
+                        .iter()
+                        .zip(Self::id_offsets(track))
+                        .map(|(s, ofs)| (Self::time_at(self.origin(), ofs), [s.c, s.h, s.r, s.n]))
+                        .min();
+                    let d = self.deadline();
+                    match next {
+                        Some((at, [c, h, r, n])) if at < d => self
+                            .result_at([hd << 2 | us, 0, 0, c, h, r, n], at + ID_FIELD * BYTE_TIME),
+                        _ => self.result_at([st0_err, 0x01, 0, pcn, hd, 1, 2], d),
+                    }
+                    return;
+                }
                 let (ok, key) = match self.disk(us) {
                     Some(d) => {
                         let key = d.trk40_key && pcn == 40;
@@ -964,6 +1164,18 @@ impl Fdc {
                 match self.disk(us) {
                     None => self.result_delayed(fail(0x05, 0)),
                     Some(d) if write && d.write_protect => self.result_delayed(fail(0x02, 0)),
+                    Some(d) if d.tracks.is_some() => match self.find() {
+                        Ok((i, id_at)) if id_at < self.deadline() => {
+                            self.sec_len = 128 << a[4];
+                            self.st = if write { St::WrXfer } else { St::RdXfer };
+                            self.begin_sector(i, id_at);
+                        }
+                        found => {
+                            let at = self.deadline();
+                            let st1 = self.search_st1();
+                            self.result_at(fail(st1, found.err().unwrap_or(0)), at)
+                        }
+                    },
                     Some(d) if a[1] != pcn || !d.sec_valid(a[1], a[2], a[3]) => {
                         let at = self.deadline();
                         let st1 = self.search_st1();
@@ -1038,11 +1250,19 @@ impl Fdc {
 
     fn load_sector(&mut self) {
         let us = self.cur_us as usize;
+        let pcn = self.pcn[us & 3];
         if let Some(d) = self.drives[us & 1].as_ref() {
+            if let Some(t) = d.track(pcn, self.cur_hd) {
+                if let Some(s) = t.get(self.cur_sec) {
+                    self.buf[..s.data.len()].copy_from_slice(&s.data);
+                }
+                self.byte_i = 0;
+                return;
+            }
             let lba = d.lba(self.cur_c, self.cur_h, self.cur_r);
             let mut b = [0u8; 512];
             d.read_sector(lba, &mut b);
-            self.buf = b;
+            self.buf[..512].copy_from_slice(&b);
         }
         self.byte_i = 0;
     }
@@ -1050,8 +1270,19 @@ impl Fdc {
     fn store_sector(&mut self) {
         let us = self.cur_us as usize;
         let (c, h, r) = (self.cur_c, self.cur_h, self.cur_r);
-        let b = self.buf;
+        let mut b = [0u8; 512];
+        b.copy_from_slice(&self.buf[..512]);
+        let (pcn, hd) = (self.pcn[us & 3], self.cur_hd);
         if let Some(d) = self.drives[us & 1].as_mut() {
+            let track = pcn as usize * d.heads as usize + hd as usize;
+            if let Some(t) = d.tracks.as_mut() {
+                if let Some(s) = t.get_mut(track).and_then(|t| t.get_mut(self.cur_sec)) {
+                    let n = s.data.len();
+                    s.data.copy_from_slice(&self.buf[..n]);
+                    d.dirty = true;
+                }
+                return;
+            }
             let lba = d.lba(c, h, r);
             d.write_sector(lba, &b);
         }
@@ -1087,6 +1318,18 @@ impl Fdc {
             let st0 = if eot_no_tc { 0x40 | base } else { base };
             let st1 = if eot_no_tc { 0x80 } else { 0 };
             self.result_now_int([st0, st1, 0, c, h, r, self.cur_n]);
+        } else if self.disk(self.cur_us).is_some_and(|d| d.tracks.is_some()) {
+            // Multi-track goes on to side 1; otherwise the head stays.
+            if self.mt && r == 1 && h == 1 {
+                self.cur_hd = 1;
+            }
+            match self.find() {
+                Ok((i, id_at)) => self.begin_sector(i, id_at),
+                Err(st2) => {
+                    let at = Self::not_found_at(self.now);
+                    self.result_at([0x40 | base, 0x04, st2, c, h, r, self.cur_n], at);
+                }
+            }
         } else if !self.disk(self.cur_us).is_some_and(|d| d.sec_valid(c, h, r)) {
             let at = Self::not_found_at(self.now);
             self.result_at([0x40 | base, 0x04, 0, c, h, r, self.cur_n], at);
@@ -1102,7 +1345,7 @@ impl Fdc {
     }
 
     fn read_byte(&mut self, tc_pulse: bool) -> u8 {
-        let v = self.buf[self.byte_i & 511];
+        let v = self.buf[self.byte_i & (MAX_SECTOR - 1)];
         let hit_tc = self.tc_latched || tc_pulse;
         self.byte_ready_at += BYTE_TIME;
         if hit_tc || self.byte_i + 1 >= self.sec_len {
@@ -1115,7 +1358,7 @@ impl Fdc {
     }
 
     fn write_byte(&mut self, v: u8, tc_pulse: bool) {
-        self.buf[self.byte_i & 511] = v;
+        self.buf[self.byte_i & (MAX_SECTOR - 1)] = v;
         let hit_tc = self.tc_latched || tc_pulse;
         if hit_tc {
             self.tc_latched = true;
@@ -1147,8 +1390,23 @@ impl Fdc {
         self.byte_ready_at += BYTE_TIME;
         if self.fmt_pos == 3 {
             self.fmt_pos = 0;
-            self.buf = [self.fmt_fill; 512];
-            self.store_sector();
+            if self.disk(self.cur_us).is_some_and(|d| d.tracks.is_some()) {
+                let s = Sector {
+                    c: self.cur_c,
+                    h: self.cur_h,
+                    r: self.cur_r,
+                    n: self.cur_n.min(6),
+                    data: vec![self.fmt_fill; 128 << self.cur_n.min(6)],
+                };
+                let us = self.cur_us as usize;
+                let (pcn, hd, first) = (self.pcn[us & 3], self.cur_hd, self.fmt_idx == 0);
+                if let Some(d) = self.drives[us & 1].as_mut() {
+                    d.format_sector(pcn, hd, first, s);
+                }
+            } else {
+                self.buf = [self.fmt_fill; MAX_SECTOR];
+                self.store_sector();
+            }
             if self.tc_latched || self.fmt_idx + 1 >= self.fmt_sc {
                 // The 765 writes gap 4b to the next index pulse.
                 let base = self.cur_hd << 2 | self.cur_us;
@@ -1160,7 +1418,8 @@ impl Fdc {
             } else {
                 self.fmt_idx += 1;
                 // The next sector's ID bytes, one pitch after this one's.
-                self.byte_ready_at += (Self::pitch(self.fmt_sc) - 4) * BYTE_TIME;
+                let len = 128 << self.args[1].min(6);
+                self.byte_ready_at += (Self::pitch_of(self.fmt_sc, len) - 4) * BYTE_TIME;
             }
         } else {
             self.fmt_pos += 1;
@@ -1456,6 +1715,191 @@ mod tests {
         assert_eq!(f.st, St::WrXfer);
         f.run_until(due + BYTE_TIME);
         assert_eq!(f.res[1], 0x10, "Overrun (underrun on write)");
+    }
+
+    /// An IMD track: (sector numbers, size code) with every sector filled
+    /// with its number (compressed records).
+    fn imd_track(out: &mut Vec<u8>, cyl: u8, head: u8, ids: &[u8], size: u8) {
+        out.extend([5, cyl, head, ids.len() as u8, size]);
+        out.extend(ids);
+        for &id in ids {
+            out.extend([2, id]);
+        }
+    }
+
+    /// Flight Simulator's layout: eight 512-byte sectors on track 0, then
+    /// five 1024-byte ones numbered 101-105, interleaved.
+    fn disk_1024(heads: u8) -> Disk {
+        let mut d = b"IMD test\x1a".to_vec();
+        for c in 0..40 {
+            for h in 0..heads {
+                if (c, h) == (0, 0) {
+                    imd_track(&mut d, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8], 2);
+                } else {
+                    imd_track(&mut d, c, h, &[101, 103, 105, 102, 104], 3);
+                }
+            }
+        }
+        Disk::from_imd(&d).unwrap()
+    }
+
+    /// Issue `cmd` (after a non-DMA SPECIFY) with the head on `pcn`.
+    fn command(f: &mut Fdc, t: u64, pcn: u8, cmd: &[u8]) {
+        f.pcn[0] = pcn;
+        f.st = St::Idle;
+        for &b in [0x03, 0xDF, 0x03].iter().chain(cmd) {
+            f.fifo_write(b, t);
+        }
+    }
+
+    /// Read `n` bytes as they come; the time of the last one.
+    fn take(f: &mut Fdc, n: usize) -> (Vec<u8>, u64) {
+        let mut t = 0;
+        let v = (0..n)
+            .map(|_| {
+                t = f.byte_ready_at;
+                f.run_until(t);
+                assert_eq!(f.st, St::RdXfer);
+                f.fifo_read(t)
+            })
+            .collect();
+        (v, t)
+    }
+
+    #[test]
+    fn ordinary_imd_stays_flat() {
+        let mut d = b"IMD test\x1a".to_vec();
+        for c in 0..40 {
+            for h in 0..2 {
+                imd_track(&mut d, c, h, &[1, 2, 3, 4, 5, 6, 7, 8, 9], 2);
+            }
+        }
+        let d = Disk::from_imd(&d).unwrap();
+        assert!(d.tracks.is_none());
+        assert_eq!((d.cyls, d.heads, d.spt, d.data.len()), (40, 2, 9, 368_640));
+    }
+
+    #[test]
+    fn reads_1024_byte_sectors_in_disk_order() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk_1024(1));
+        spun(&mut f);
+        // READ DATA C=3 H=0 R=102 N=3: the fourth sector on the track.
+        command(&mut f, 0, 3, &[0x46, 0, 3, 0, 102, 3, 105, 0x2A, 0xFF]);
+        let pitch = SECTOR_PITCH + 512;
+        assert_eq!(
+            f.byte_ready_at,
+            (INDEX_GAP + 3 * pitch + ID_TO_DATA + 1) * BYTE_TIME
+        );
+        let (v, _) = take(&mut f, 1024);
+        assert!(v.iter().all(|&b| b == 102));
+        // No TC: goes on with 103, which has just gone by.
+        assert_eq!((f.st, f.cur_r), (St::RdXfer, 103));
+        let (v, _) = take(&mut f, 1024);
+        assert!(v.iter().all(|&b| b == 103));
+        // Track 0 keeps its 512-byte sectors.
+        command(&mut f, 0, 0, &[0x46, 0, 0, 0, 8, 2, 8, 0x2A, 0xFF]);
+        let (v, _) = take(&mut f, 512);
+        assert!(v.iter().all(|&b| b == 8));
+        assert_eq!(f.st, St::Result, "EOT");
+        assert_eq!(f.res[..3], [0x40, 0x80, 0]);
+    }
+
+    #[test]
+    fn the_whole_id_field_must_match() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk_1024(1));
+        spun(&mut f);
+        // Size 512, a number that is not there, another cylinder's ID.
+        for (c, r, n, st2) in [(3, 101, 2, 0), (3, 1, 3, 0), (4, 101, 3, 0x10)] {
+            command(&mut f, 0, 3, &[0x46, 0, c, 0, r, n, 105, 0x2A, 0xFF]);
+            assert_eq!(f.st, St::IdWait);
+            f.run_until(2 * REV_TIME);
+            assert_eq!(f.res, [0x40, 0x04, st2, c, 0, r, n]);
+        }
+    }
+
+    #[test]
+    fn read_id_reports_the_recorded_id() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk_1024(1));
+        spun(&mut f);
+        // Past the first sector's ID field.
+        command(&mut f, (INDEX_GAP + 1) * BYTE_TIME, 7, &[0x4A, 0]);
+        f.run_until(REV_TIME);
+        assert_eq!(f.res, [0, 0, 0, 7, 0, 103, 3]);
+        // A track that was never formatted.
+        command(&mut f, 0, 41, &[0x4A, 0]);
+        f.run_until(2 * REV_TIME);
+        assert_eq!(f.res[..2], [0x40, 0x01]);
+    }
+
+    #[test]
+    fn id_maps_and_size_maps_are_kept() {
+        // Sector 0 says cylinder 232, head 127; sizes come from a table.
+        let mut d = b"IMD test\x1a".to_vec();
+        d.extend([5, 0, 0xC0, 2, 0xFF, 1, 0, 0, 232, 0, 127]);
+        d.extend([0x00, 0x02, 0x80, 0x00]); // 512, 128
+        d.extend([2, 0x11, 2, 0x22]);
+        let d = Disk::from_imd(&d).unwrap();
+        let t = d.track(0, 0).unwrap();
+        let ids: Vec<_> = t.iter().map(|s| (s.c, s.h, s.r, s.n)).collect();
+        assert_eq!(ids, [(0, 0, 1, 2), (232, 127, 0, 0)]);
+        assert_eq!((t[0].data.len(), t[1].data.len()), (512, 128));
+    }
+
+    #[test]
+    fn multi_track_read_goes_on_to_side_1() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk_1024(2));
+        spun(&mut f);
+        command(&mut f, 0, 2, &[0xC6, 0, 2, 0, 1, 3, 1, 0x2A, 0xFF]);
+        assert_eq!(f.st, St::IdWait, "no sector 1");
+        f.drives[0].as_mut().unwrap().tracks.as_mut().unwrap()[4][0].r = 1;
+        f.drives[0].as_mut().unwrap().tracks.as_mut().unwrap()[5][0] = Sector {
+            c: 2,
+            h: 1,
+            r: 1,
+            n: 3,
+            data: vec![0x77; 1024],
+        };
+        f.id_at = None;
+        command(&mut f, 0, 2, &[0xC6, 0, 2, 0, 1, 3, 1, 0x2A, 0xFF]);
+        take(&mut f, 1024);
+        let (v, _) = take(&mut f, 1024);
+        assert!(v.iter().all(|&b| b == 0x77));
+    }
+
+    #[test]
+    fn writes_and_formats_1024_byte_sectors() {
+        let mut f = Fdc::new();
+        f.drives[0] = Some(disk_1024(1));
+        spun(&mut f);
+        let give = |f: &mut Fdc, v: &[u8]| {
+            for &b in v {
+                let t = f.byte_ready_at;
+                f.run_until(t);
+                f.fifo_write(b, t);
+            }
+        };
+        command(&mut f, 0, 5, &[0x45, 0, 5, 0, 104, 3, 104, 0x2A, 0xFF]);
+        assert_eq!(f.st, St::WrXfer);
+        give(&mut f, &[0x5A; 1024]);
+        let d = f.drives[0].as_ref().unwrap();
+        assert!(d.dirty);
+        for s in d.track(5, 0).unwrap() {
+            let want = if s.r == 104 { 0x5A } else { s.r };
+            assert!(s.data.iter().all(|&b| b == want), "sector {}", s.r);
+        }
+        // FORMAT TRACK: two 256-byte sectors take the five's place.
+        command(&mut f, 0, 5, &[0x4D, 0, 1, 2, 0x20, 0xE5]);
+        give(&mut f, &[5, 0, 9, 1, 5, 0, 10, 1]);
+        let t = f.drives[0].as_ref().unwrap().track(5, 0).unwrap();
+        let got: Vec<_> = t
+            .iter()
+            .map(|s| (s.r, s.n, s.data.len(), s.data[0]))
+            .collect();
+        assert_eq!(got, [(9, 1, 256, 0xE5), (10, 1, 256, 0xE5)]);
     }
 
     #[test]

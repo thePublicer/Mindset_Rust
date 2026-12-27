@@ -658,14 +658,15 @@ fn build(args: &Args) -> Result<Machine, String> {
 fn load_floppy(drive: usize, p: &Path) -> Result<Disk, String> {
     let d = Disk::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
     eprintln!(
-        "{}: {} ({}x{}x{}{}{})",
+        "{}: {} ({}x{}x{}{}{}{})",
         ["A", "B"][drive],
         p.display(),
         d.cyls,
         d.heads,
         d.spt,
         if d.trk0_spt10 { ", track 0 x10" } else { "" },
-        if d.trk40_key { ", track 40 key" } else { "" }
+        if d.trk40_key { ", track 40 key" } else { "" },
+        if d.tracks.is_some() { ", mixed sectors" } else { "" }
     );
     Ok(d)
 }
