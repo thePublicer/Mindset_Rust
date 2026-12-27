@@ -423,6 +423,15 @@ AT.BAS 80 collision checks in 12,000 frames; Vyper's title-music tempo against t
 recording moved from 0.985x to 1.000x. The display's own refresh of the 32 KB system RAM costs
 nothing extra beyond its fetches (already modelled).
 
+## Default screen position
+
+Without an NVRAM file the screen position (NVRAM byte 0x1E) is 77h, which centres the picture in
+the 752x480 raster: a 640x400 screen has borders of 51/61 pixels left/right and 37/43 lines
+top/bottom. The FPGA core uses 6Dh (96/16 and 32/48), the value the BIOS itself writes after a
+"Power Fail" (F800:6EBC in v1.07). That default may have looked centred on a 1984 TV, whose visible
+area need not match this raster; this has not been checked on real hardware. Saved NVRAM files keep
+their own position, and a blank one still gets the BIOS's 6Dh.
+
 ## PC port reads and NMI
 
 A read of a PC port (0000h-7FFFh) raises NMI once DMA channel 1 has drained the I/O trap FIFO;

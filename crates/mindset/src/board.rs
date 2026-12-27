@@ -118,7 +118,8 @@ pub struct Board {
     pub io_log: bool,
 }
 
-/// Default System MCU NVRAM contents (`nvram_default_byte` in the RTL).
+/// Default System MCU NVRAM contents (`nvram_default_byte` in the RTL, except
+/// the screen position: see "Default screen position" in `docs/ACCURACY.md`).
 fn nvram_default(i: usize) -> u8 {
     match i {
         0x02 | 0x03 => 0,
@@ -127,7 +128,7 @@ fn nvram_default(i: usize) -> u8 {
         0x07 => 4,
         0x08 => 84,
         0x1D => 0x34,
-        0x1E => 0x6D,
+        0x1E => 0x77, // screen position: centred in the 752x480 raster
         _ => 0,
     }
 }
