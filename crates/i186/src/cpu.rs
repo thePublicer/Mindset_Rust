@@ -106,14 +106,16 @@ impl<B: Bus> Sys<'_, B> {
         }
     }
 
-    /// Word read at segment:offset (handles odd addresses and the
-    /// offset 0xFFFF segment wrap).
+    /// Word read at segment:offset, as two byte cycles if the address is
+    /// odd. The second byte of a word at offset 0xFFFF comes from behind the
+    /// segment (physical address + 1); only the 8086 wraps to offset 0
+    /// (Intel 80186 Hardware Reference Manual 1990, appendix A).
     fn rd16(&mut self, seg: u16, off: u16) -> u16 {
         let a = lin(seg, off);
-        if off == 0xFFFF || a & 1 != 0 {
+        if a & 1 != 0 {
             self.extra += 4;
             let lo = self.rd8(a) as u16;
-            let hi = self.rd8(lin(seg, off.wrapping_add(1))) as u16;
+            let hi = self.rd8(a + 1) as u16;
             return lo | (hi << 8);
         }
         self.cycles += 1;
@@ -124,12 +126,13 @@ impl<B: Bus> Sys<'_, B> {
         self.bus.mem_read(a, WORD)
     }
 
+    /// Word write at segment:offset (see `rd16`).
     fn wr16(&mut self, seg: u16, off: u16, v: u16) {
         let a = lin(seg, off);
-        if off == 0xFFFF || a & 1 != 0 {
+        if a & 1 != 0 {
             self.extra += 4;
             self.wr8(a, v as u8);
-            self.wr8(lin(seg, off.wrapping_add(1)), (v >> 8) as u8);
+            self.wr8(a + 1, (v >> 8) as u8);
             return;
         }
         self.cycles += 1;
@@ -2427,6 +2430,59 @@ mod tests {
         assert_eq!((chip.cpu.sregs[CS], chip.cpu.ip), (0x0300, 0x1234));
         // pushed IP points at the faulting opcode
         assert_eq!(ram.mem[0x7FFA], 0x00);
+    }
+
+    #[test]
+    fn word_at_segment_end_runs_past_it() {
+        // mov ax,[FFFF] ; mov [FFFF],bx ; push cx, with SP = 1
+        let code = [0xA1, 0xFF, 0xFF, 0x89, 0x1E, 0xFF, 0xFF, 0x51];
+        let mut ram = Ram {
+            mem: vec![0; 0x100000],
+            io: vec![],
+        };
+        ram.mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        ram.mem[0x2FFFF] = 0x34;
+        ram.mem[0x30000] = 0x12;
+        ram.mem[0x20000] = 0xEE; // offset 0 of DS and of SS: not touched
+        ram.mem[0x40000] = 0xEE;
+        let mut chip = I186::new();
+        chip.cpu.sregs[CS] = 0x0100;
+        chip.cpu.sregs[DS] = 0x2000;
+        chip.cpu.sregs[SS] = 0x4000;
+        chip.cpu.ip = 0;
+        chip.cpu.regs[BX] = 0x5678;
+        chip.cpu.regs[CX] = 0x9ABC;
+        chip.cpu.regs[SP] = 1;
+        chip.step(&mut ram);
+        assert_eq!(chip.cpu.regs[AX], 0x1234);
+        chip.step(&mut ram);
+        assert_eq!((ram.mem[0x2FFFF], ram.mem[0x30000]), (0x78, 0x56));
+        chip.step(&mut ram);
+        assert_eq!(chip.cpu.regs[SP], 0xFFFF);
+        assert_eq!((ram.mem[0x4FFFF], ram.mem[0x50000]), (0xBC, 0x9A));
+        assert_eq!((ram.mem[0x20000], ram.mem[0x40000]), (0xEE, 0xEE));
+    }
+
+    #[test]
+    fn esc_traps_only_with_relreg_bit_15() {
+        let run = |relreg: u16| {
+            let mut ram = Ram {
+                mem: vec![0; 0x100000],
+                io: vec![],
+            };
+            ram.mem[0x1C..0x20].copy_from_slice(&[0x34, 0x12, 0x00, 0x03]);
+            ram.mem[0x1000..0x1002].copy_from_slice(&[0xD8, 0xC0]);
+            let mut chip = I186::new();
+            chip.cpu.sregs = [0, 0x0100, 0, 0];
+            chip.cpu.ip = 0;
+            chip.cpu.regs[SP] = 0x8000;
+            chip.pcb.write(0x7F, WORD, relreg);
+            chip.step(&mut ram);
+            (chip.cpu.sregs[CS], chip.cpu.ip)
+        };
+        assert_eq!(run(0x20FF), (0x0100, 2));
+        assert_eq!(run(0x60FF), (0x0100, 2), "bit 14 is not ET");
+        assert_eq!(run(0xA0FF), (0x0300, 0x1234));
     }
 
     #[test]

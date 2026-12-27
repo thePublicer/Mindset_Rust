@@ -211,9 +211,10 @@ impl Pcb {
     // Relocation / decode
     // ------------------------------------------------------------------
 
-    /// ESC opcodes trap to INT 7 when RELREG.ET is set.
+    /// ESC opcodes trap to INT 7 when RELREG.ET (bit 15) is set (80186
+    /// Hardware Reference Manual 1990, Fig. 53, p. 5-2).
     pub fn esc_trap(&self) -> bool {
-        self.relreg & (1 << 14) != 0
+        self.relreg & (1 << 15) != 0
     }
 
     /// Does an I/O access to `port` hit the PCB? Returns the register
@@ -793,7 +794,9 @@ impl Pcb {
             if con & DMA_TC != 0 || (con >> 6) & 3 == 0 {
                 self.dma_con[ch] &= !DMA_ST;
             }
-            if con & DMA_INT != 0 {
+            // The interrupt needs both INT and TC (80186 Hardware Reference
+            // Manual 1990, p. 8-2), even if the channel stops without TC.
+            if con & DMA_INT != 0 && con & DMA_TC != 0 {
                 self.request |= 4 << ch;
             }
         }
@@ -896,6 +899,39 @@ mod tests {
         assert_eq!(p.pending(), None, "level request follows the low pin");
         p.set_int(0, true);
         assert_eq!(p.pending(), Some(0x0C));
+    }
+
+    #[test]
+    fn dma_interrupt_needs_int_and_tc() {
+        struct Null;
+        impl Bus for Null {
+            fn mem_read(&mut self, _: u32, _: ByteSel) -> u16 {
+                0
+            }
+            fn mem_write(&mut self, _: u32, _: ByteSel, _: u16) {}
+            fn io_read(&mut self, _: u16, _: ByteSel) -> u16 {
+                0
+            }
+            fn io_write(&mut self, _: u16, _: ByteSel, _: u16) {}
+        }
+        for (bits, vec) in [
+            (0, None),
+            (DMA_TC, None),
+            (DMA_INT, None),
+            (DMA_INT | DMA_TC, Some(0x0B)),
+        ] {
+            let mut p = Pcb::new();
+            p.write(0x1B, WORD, 0); // unmask DMA1
+            p.write(0x6C, WORD, 2);
+            let con = DMA_DST_MEM | DMA_SRC_MEM | DMA_CHG | DMA_ST | DMA_WORD | bits;
+            p.write(0x6D, WORD, con);
+            assert!(p.dma_step(&mut Null).is_some());
+            assert_eq!(p.pending(), None, "count not at 0 yet");
+            assert!(p.dma_step(&mut Null).is_some());
+            assert_eq!(p.pending(), vec, "control bits {bits:04X}");
+            // An unsynchronized channel stops at 0 in any case.
+            assert!(p.dma_step(&mut Null).is_none());
+        }
     }
 
     #[test]

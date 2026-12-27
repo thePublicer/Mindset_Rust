@@ -16,6 +16,10 @@
 //! the FPGA core and MAME set it after every command. Mindset GW-BASIC's
 //! object collisions (AT.BAS) are built on it.
 //!
+//! Right-to-left copies (packet mode bit 0x0020, INT EFh AH=08h DX bits 2/3)
+//! are a guess at the real chip that fits the BIOS's packets; the FPGA core
+//! and MAME ignore the bit (see `blit`).
+//!
 //! The blit runs to completion before the triggering OUT finishes (the
 //! RTL holds the I/O acknowledge, MAME runs it synchronously). On the board
 //! the CPU keeps running during a blit: the GCP's BUSY pin drives the
@@ -186,6 +190,12 @@ impl Gcp {
 
     fn blit<M: GcpMem>(&mut self, m: &mut M, p: &Packet) -> u32 {
         let mut ops = 0u32;
+        // Right to left. GUESS: no document describes this bit and nobody has
+        // checked it on a real chip. What is known is the BIOS's side: it sets
+        // the bit for right-to-left copies and then gives the addresses of the
+        // words that hold the right-hand pixels, but still the shifts of the
+        // left edge.
+        let leftward = p.mode & (1 << 5) != 0;
         if p.mode & (1 << 9) != 0 {
             // Pattern fill: copy one raw word width/2 times.
             let n = p.width >> 1;
@@ -204,14 +214,15 @@ impl Gcp {
             if p.height == 0 || nw == 0 {
                 return 0;
             }
+            let step = if leftward { 2u16.wrapping_neg() } else { 2 };
             let (mut sa, mut da) = (p.src_adr, p.dst_adr);
             for _ in 0..p.height {
                 let (mut sc, mut dc) = (sa, da);
                 for _ in 0..nw {
                     let t = m.rd(phys(p.src_seg, sc));
                     m.wr(phys(p.dst_seg, dc), t);
-                    sc = sc.wrapping_add(2);
-                    dc = dc.wrapping_add(2);
+                    sc = sc.wrapping_add(step);
+                    dc = dc.wrapping_add(step);
                     ops += 2;
                 }
                 sa = sa.wrapping_add(p.sy);
@@ -251,20 +262,50 @@ impl Gcp {
         let all_except = p.mode & (1 << 10) != 0;
 
         let (mut sa, mut da) = (p.src_adr, p.dst_adr);
+        if leftward {
+            // Go back to the left-hand words. Each source line is then read
+            // completely before any of it is written, which gives an
+            // overlapping copy to the right the result of a right-to-left
+            // one. The real chip more likely works through the line backwards.
+            let back = |sft: u16| {
+                let words = (p.width.max(1) as u32 - 1 + (15 - (sft & 15) as u32)) >> 4;
+                (2 * words) as u16
+            };
+            if src_inc {
+                sa = sa.wrapping_sub(back(p.src_sft));
+            }
+            da = da.wrapping_sub(back(p.dst_sft));
+        }
+        let src_step = if src_inc { 2 } else { 0 };
+        let mut line: Vec<u16> = Vec::new();
         for _ in 0..p.height {
             let (mut sc, mut dc) = (sa, da);
+            if leftward {
+                line.clear();
+                line.extend((0..nw as u32 + preload as u32).map(|i| {
+                    let off = sa.wrapping_add((i * src_step as u32) as u16);
+                    m.rd(phys(p.src_seg, off))
+                }));
+            }
+            let mut buffered = line.iter();
+            // The next source word, from the line buffer if there is one.
+            let mut next_src = |m: &mut M| {
+                let w = match buffered.next() {
+                    Some(&w) => w,
+                    None => m.rd(phys(p.src_seg, sc)),
+                };
+                sc = sc.wrapping_add(src_step);
+                sw(w)
+            };
             let mut cmask = swmask;
             let mut prev: u16 = 0;
             if preload {
-                prev = sw(m.rd(phys(p.src_seg, sc)));
+                prev = next_src(m);
                 ops += 1;
-                if src_inc {
-                    sc = sc.wrapping_add(2);
-                }
             }
             let mut wc = nw;
             loop {
-                let cur = sw(m.rd(phys(p.src_seg, sc)));
+                let cur = next_src(m);
                 let shifted = ((((prev as u32) << 16) | cur as u32) >> shift_r) as u16;
                 prev = cur;
                 let s = shifted & p.rmask;
@@ -293,9 +334,6 @@ impl Gcp {
                     break;
                 }
                 wc -= 1;
-                if src_inc {
-                    sc = sc.wrapping_add(2);
-                }
                 dc = dc.wrapping_add(2);
                 cmask = if wc == 1 { ewmask } else { mwmask };
             }
@@ -415,6 +453,85 @@ mod tests {
             assert_eq!(g.irq, irq, "gmode {gmode:04X}");
             assert!(!g.collided);
         }
+    }
+
+    /// Copy `width` pixels (1 bpp) from bit `sx` to bit `dx` of the same
+    /// three lines (16 bytes each), with a packet as the BIOS builds it.
+    /// Returns the lines before and after.
+    fn copy_onto_itself(mode: u16, sx: u16, dx: u16, width: u16) -> [Vec<u8>; 2] {
+        let mut m = Flat(vec![0; 0x100000]);
+        put_be(&mut m, 0xBFD76, 0x0005);
+        put_be(&mut m, 0xBFD7A, 0x1000);
+        // The word of the right-hand pixel for a right-to-left copy, else of
+        // the left-hand one; the shift is that of the left edge either way.
+        let adr = |x: u16| {
+            let last = if mode & 0x20 != 0 { width - 1 } else { 0 };
+            (x + last) / 16 * 2
+        };
+        let pkt = [
+            mode,
+            adr(sx),
+            15 - sx % 16,
+            adr(dx),
+            15 - dx % 16,
+            width,
+            3,
+            16,
+            16,
+            0xFFFF,
+            0x2000,
+            0x2000,
+            0xFFFF,
+            0,
+        ];
+        for (i, w) in pkt.iter().enumerate() {
+            put_be(&mut m, 0x10000 + 2 * i, *w);
+        }
+        for i in 0..48 {
+            m.0[0x20000 + i] = (i as u8).wrapping_mul(0x6D) ^ 0x35;
+        }
+        let before = m.0[0x20000..0x20030].to_vec();
+        Gcp::default().trigger(&mut m);
+        [before, m.0[0x20000..0x20030].to_vec()]
+    }
+
+    /// What `copy_onto_itself` must give, pixel by pixel.
+    fn copied(before: &[u8], sx: u16, dx: u16, width: u16) -> Vec<u8> {
+        let mut want = before.to_vec();
+        for y in 0..3 {
+            for i in 0..width as usize {
+                let (s, d) = (sx as usize + i, dx as usize + i);
+                let bit = before[16 * y + s / 8] >> (7 - s % 8) & 1;
+                let byte = &mut want[16 * y + d / 8];
+                *byte = *byte & !(0x80 >> (d % 8)) | bit << (7 - d % 8);
+            }
+        }
+        want
+    }
+
+    #[test]
+    fn right_to_left_copy_keeps_overlapping_source() {
+        for sx in 0..18 {
+            for dx in sx..sx + 34 {
+                for width in [1, 2, 15, 16, 17, 31, 32, 33, 38, 60] {
+                    let [before, after] = copy_onto_itself(0x0120, sx, dx, width);
+                    assert_eq!(
+                        after,
+                        copied(&before, sx, dx, width),
+                        "from {sx} to {dx}, width {width}"
+                    );
+                }
+            }
+        }
+        // Without the bit the source is overwritten before it is read.
+        let [before, after] = copy_onto_itself(0x0100, 0, 16, 60);
+        assert_ne!(after, copied(&before, 0, 16, 60));
+    }
+
+    #[test]
+    fn right_to_left_fast_copy() {
+        let [before, after] = copy_onto_itself(0x4120, 0, 16, 64);
+        assert_eq!(after, copied(&before, 0, 16, 64));
     }
 
     /// 1 bpp transparent copy with collision detection over a destination

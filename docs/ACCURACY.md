@@ -271,6 +271,29 @@ SAMPLE2.EXE ("Real Time Cubes" by Ralph Russell) draws the same as the FPGA simu
 face shading, clipping); its cube positions at a given frame differ because the simulator's CPU is
 faster (item 7).
 
+## Right-to-left blits
+
+Packet mode bit 0x0020 is set by the BIOS for right-to-left copies (INT EFh AH=08h, DX bits 2 and 3).
+The FPGA core and MAME ignore it, so a copy to the right onto itself destroyed its source, and even a
+copy without overlap landed in the wrong words. **The behaviour here is a guess**: no document
+describes the bit and nobody has checked it on a real Mindset. It rests on the packets of BIOS 1.07
+and 2.10, which give the addresses of the words with the right-hand pixels but the shifts of the left
+edge. The emulator computes the left-hand addresses and reads each source line completely before
+writing it; the real chip more likely works backwards through the line. Fast word copies (0x4000)
+step backwards with the bit set; only BIOS 2.10 can ask for that (1.07 ignores the direction there).
+
+## 80186 details that differ from the FPGA core
+
+From the Intel 80186 Hardware Reference Manual (1990), checked by `tools/accuracy.py` in
+thePublicer/mindset_computer_doc, not on a real Mindset:
+
+- A word at offset FFFFh has its second byte behind the segment (physical address + 1), not at
+  offset 0 as on the 8086 (appendix A). The FPGA core does this too.
+- ESC opcodes trap to INT 7 if bit 15 (ET) of the relocation register is set (Fig. 53, p. 5-2). The
+  FPGA core never traps.
+- A DMA channel interrupts at the end of its count only if both INT and TC are set in its control
+  word (p. 8-2). The FPGA core looks at INT alone.
+
 ## SASI drive types
 
 The drive type is the module's DIP switches (`~dip & 0x70`), and each BIOS has its own table:
