@@ -243,6 +243,8 @@ pub struct Cpu {
     pub ip: u16,
     pub flags: u16,
     pub halted: bool,
+    /// Latched non-maskable interrupt, taken before the next instruction.
+    pub nmi: bool,
     /// Interrupts held off for one instruction (after MOV/POP SS, STI).
     inhibit: bool,
     // Per-instruction decode state
@@ -285,6 +287,7 @@ impl Cpu {
             ip: 0,
             flags: FLAGS_FIXED,
             halted: false,
+            nmi: false,
             inhibit: false,
             seg_ovr: None,
             rep: 0,
@@ -308,6 +311,7 @@ impl Cpu {
         self.ip = 0;
         self.flags = FLAGS_FIXED;
         self.halted = false;
+        self.nmi = false;
         self.inhibit = false;
         self.rep_active = false;
         self.waiting = false;
@@ -715,6 +719,17 @@ impl Cpu {
             cycles: 0,
             fetched: 0,
         };
+        if self.nmi && !self.inhibit {
+            self.nmi = false;
+            self.halted = false;
+            self.rep_active = false;
+            self.waiting = false;
+            s.pcb.halt_dma(true);
+            self.interrupt(&mut s, 2);
+            let c = IRQ_CLOCKS + s.extra + std::mem::take(&mut self.dma_bus);
+            self.flush();
+            return c;
+        }
         if !self.inhibit && self.f(IF) {
             if let Some(vec) = s.pcb.ack() {
                 self.halted = false;
@@ -1430,6 +1445,7 @@ impl Cpu {
                 self.sregs[CS] = self.pop(s);
                 let f = self.pop(s);
                 self.set_flags(f);
+                s.pcb.halt_dma(false);
                 Ok(28)
             }
             0xD4 => {
@@ -2376,6 +2392,23 @@ mod tests {
         let code = [0xB8, 0x01, 0x00, 0xB1, 0x21, 0xD3, 0xE0, 0x6B, 0xC0, 0xFD];
         let (c, _) = run(&code, 4);
         assert_eq!(c.cpu.regs[AX], (-6i16) as u16);
+    }
+
+    #[test]
+    fn nmi_ignores_if_and_halts_dma_until_iret() {
+        // cli ; hlt ; nop, with vector 2 -> 0200:0000 = iret
+        let (mut chip, mut ram) = run(&[0xFA, 0xF4, 0x90], 2);
+        assert!(chip.cpu.halted && !chip.cpu.f(IF));
+        ram.mem[0x08..0x0C].copy_from_slice(&[0x00, 0x00, 0x00, 0x02]);
+        ram.mem[0x2000] = 0xCF;
+        chip.cpu.nmi = true;
+        chip.step(&mut ram);
+        assert_eq!((chip.cpu.sregs[CS], chip.cpu.ip), (0x0200, 0));
+        assert!(!chip.cpu.nmi && !chip.cpu.halted);
+        assert_eq!(chip.pcb.intr_status & 0x8000, 0x8000);
+        chip.step(&mut ram);
+        assert_eq!((chip.cpu.sregs[CS], chip.cpu.ip), (0x0100, 2));
+        assert_eq!(chip.pcb.intr_status & 0x8000, 0);
     }
 
     #[test]

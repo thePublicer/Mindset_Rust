@@ -327,6 +327,16 @@ impl Pcb {
         None
     }
 
+    /// DHLT (interrupt status bit 15): an NMI holds off DMA until the
+    /// handler clears it or an IRET does.
+    pub fn halt_dma(&mut self, on: bool) {
+        if on {
+            self.intr_status |= 0x8000;
+        } else {
+            self.intr_status &= !0x8000;
+        }
+    }
+
     /// Vector type the CPU would take right now, if any.
     pub fn pending(&self) -> Option<u8> {
         self.resolve().map(|(v, _)| v)

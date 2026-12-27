@@ -100,6 +100,9 @@ impl Machine {
         self.board.now += c as u64 * TU_CPU;
         let now = self.board.now;
         self.board.sync(now);
+        if std::mem::take(&mut self.board.iotrap.nmi) {
+            self.cpu.cpu.nmi = true;
+        }
         let ints = self.board.int_lines();
         for (n, &lvl) in ints.iter().enumerate() {
             if lvl != self.int_state[n] {

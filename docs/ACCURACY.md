@@ -423,6 +423,25 @@ AT.BAS 80 collision checks in 12,000 frames; Vyper's title-music tempo against t
 recording moved from 0.985x to 1.000x. The display's own refresh of the 32 KB system RAM costs
 nothing extra beyond its fetches (already modelled).
 
+## PC port reads and NMI
+
+A read of a PC port (0000h-7FFFh) raises NMI once DMA channel 1 has drained the I/O trap FIFO;
+writes raise only INT0. The FPGA core ties NMI to 0 and MAME's model has the trap on INT0 only, so
+this deviates from both. It is inferred from the BIOS, not from the schematics or real hardware:
+
+- The INT 02h handler (F800:6558 in v1.07, F000:6C8C in v2.10) clears the 80186's DMA halt bit
+  (DHLT, which an NMI sets), reads 8048h to clear the trap, sends INT0's end of interrupt, runs the
+  port emulation and returns with its result in AX.
+- The INT0 handler (F800:0E64) runs the same emulation but restores the old AX, so a read serviced
+  there always returned 0.
+- INT0 is also blocked while the keyboard's INT3 is in service, so an INT 09h handler could never
+  have read port 60h through it.
+
+With NMI, a test program that hooks INT 09h and reads port 60h gets 1E 9E 30 B0 ... for typed
+"ab..." on both BIOSes, with or without STI and chaining to the BIOS; before, every read gave 0.
+The time between the end of the DMA transfer and the NMI is not known; here it is taken before the
+next instruction. The CPU sets DHLT on an NMI and clears it on IRET, per Intel's data sheet.
+
 ## Floppy rotation
 
 The FDC model used to start a sector's data 32 us after the command. Now the disk turns at
