@@ -112,6 +112,36 @@ fn map_key(k: HK) -> Option<Key> {
 /// keeps the guest cursor under the host pointer there.
 const PX_PER_COUNT: f64 = 2.0;
 
+/// Frames a lone -1 waits for more movement. The keyboard firmware still gets
+/// every -1 through when they are further apart than this.
+const HOLD_FRAMES: u32 = 4;
+
+/// Keeps slow movement left and up from getting lost.
+///
+/// The keyboard firmware takes a scan for an idle joystick or an empty socket,
+/// and drops it, when the two nibbles of every counter are equal and nothing
+/// changed since the last scan (kbd_v3.0 at 247h-258h). A mouse that moves by -1
+/// (FFh) scan after scan looks just like that. So send -1s in pairs: FEh is safe.
+#[derive(Default)]
+struct Pairs {
+    held: (i32, i32),
+    age: u32,
+}
+
+impl Pairs {
+    /// One frame's counts in, the counts to give to the mouse out.
+    fn step(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let sum = (self.held.0 + dx, self.held.1 + dy);
+        if matches!(sum, (-1, 0) | (0, -1) | (-1, -1)) && self.age < HOLD_FRAMES {
+            self.held = sum;
+            self.age += 1;
+            return (0, 0);
+        }
+        *self = Pairs::default();
+        sum
+    }
+}
+
 /// Host pointer -> Mindset mouse.
 ///
 /// With pointer capture (macOS, Windows, X11): a click on the window captures the
@@ -130,6 +160,7 @@ struct HostMouse {
     swallow: bool,
     last: Option<(f64, f64)>,
     acc: (f64, f64),
+    pairs: Pairs,
     /// Host units (points or pixels) per picture pixel: the window scale.
     scale: f64,
     cursor_shown: bool,
@@ -144,6 +175,7 @@ impl HostMouse {
             swallow: false,
             last: None,
             acc: (0.0, 0.0),
+            pairs: Pairs::default(),
             scale,
             cursor_shown: true,
         }
@@ -164,23 +196,26 @@ impl HostMouse {
         }
     }
 
-    /// Send `d` host units of motion (picture pixels times `scale`).
+    /// Send host units of motion (picture pixels times `scale`). Call it every
+    /// frame, also without motion.
     fn feed(&mut self, m: &mut Machine, dx: f64, dy: f64) {
         self.acc.0 += dx / (PX_PER_COUNT * self.scale);
         self.acc.1 += dy / (PX_PER_COUNT * self.scale);
         let (cx, cy) = (self.acc.0.trunc(), self.acc.1.trunc());
         self.acc.0 -= cx;
         self.acc.1 -= cy;
-        m.board.keys.mouse_move(
+        let (dx, dy) = self.pairs.step(
             cx.clamp(-127.0, 127.0) as i32,
             cy.clamp(-127.0, 127.0) as i32,
         );
+        m.board.keys.mouse_move(dx, dy);
     }
 
     fn release(&mut self, win: &mut Window, m: &mut Machine) {
         self.captured = false;
         self.last = None;
         self.acc = (0.0, 0.0);
+        self.pairs = Pairs::default();
         m.board.keys.mouse_left = false;
         m.board.keys.mouse_right = false;
         self.show_cursor(win, true);
@@ -194,6 +229,7 @@ impl HostMouse {
         self.captured = true;
         self.anchor = p;
         self.acc = (0.0, 0.0);
+        self.pairs = Pairs::default();
         self.show_cursor(win, false);
         win.set_title(TITLE_CAPTURED);
         true
@@ -217,8 +253,8 @@ impl HostMouse {
                     if let Some(p) = crate::pointer::cursor() {
                         self.anchor = p;
                     }
-                    self.feed(m, dx, dy);
                 }
+                self.feed(m, dx, dy);
             }
             if !left {
                 self.swallow = false;
@@ -238,6 +274,7 @@ impl HostMouse {
         let Some((x, y)) = win.get_mouse_pos(MouseMode::Discard) else {
             self.last = None;
             self.acc = (0.0, 0.0);
+            self.pairs = Pairs::default();
             m.board.keys.mouse_left = false;
             m.board.keys.mouse_right = false;
             return;
@@ -1077,6 +1114,27 @@ mod tests {
         let m = crate::build(&args).unwrap();
         let menu = Menu::new(&args, false);
         (args, m, menu)
+    }
+
+    #[test]
+    fn slow_mouse_steps_go_in_pairs() {
+        // -1 every `gap` frames: nothing is lost, and up to a gap of
+        // HOLD_FRAMES the firmware never sees a lone -1.
+        for gap in 1..=8 {
+            let mut p = Pairs::default();
+            let out: Vec<_> = (0..gap * 20 + HOLD_FRAMES)
+                .map(|f| (f % gap == 0 && f < gap * 20) as i32)
+                .map(|n| p.step(-n, 0).0)
+                .collect();
+            assert_eq!(out.iter().sum::<i32>(), -20, "gap {gap}");
+            assert_eq!(out.contains(&-1), gap > HOLD_FRAMES, "gap {gap}");
+        }
+        // Other movement is not delayed, and takes a held step along.
+        let mut p = Pairs::default();
+        assert_eq!(p.step(1, 0), (1, 0));
+        assert_eq!(p.step(-1, 1), (-1, 1));
+        assert_eq!(p.step(-1, 0), (0, 0));
+        assert_eq!(p.step(-127, 5), (-128, 5));
     }
 
     #[test]

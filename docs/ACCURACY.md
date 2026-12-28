@@ -573,6 +573,18 @@ top left. `--mouse-port a` puts the mouse in port A and the joystick in B; MOUSE
 follows the mouse (it does not clamp its own x/y, so it can leave the screen). Port B stays the
 default (PC Paintbrush and Vyper's joystick were tested that way).
 
+### Steps of -1 can get lost
+
+The keyboard firmware (`kbd_v3.0`, 247h-258h) drops a scan when both nibbles of all four counters
+are equal and nothing changed since the scan before. That is how it ignores idle joysticks and
+empty ports, but a mouse that moves by -1 (FFh) scan after scan looks the same. Measured with
+INT EEh AH=1Fh on both BIOS versions: +1 per frame for 100 frames gives +100, -1 gives -53, -2
+gives -200. +17 (11h) is lost the same way. The emulator runs the firmware, so it does this too.
+Whether a real mouse does depends on its counters, which are modelled after MAME.
+
+The window therefore holds a lone -1 for up to four frames and sends it with the next one
+(`Pairs` in `window.rs`). `--mouse` sends exactly what it is told.
+
 ## IMD disks take writes
 
 IMD images used to be mounted write-protected, because the emulator does not write IMD files
