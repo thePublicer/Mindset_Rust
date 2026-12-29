@@ -326,6 +326,83 @@ fn keep_responsive() {
 #[cfg(not(target_os = "macos"))]
 fn keep_responsive() {}
 
+/// Run the calling thread ahead of ordinary ones. A frame takes ~3 ms of its
+/// 16.7, but at normal priority other programs held the emulation thread up
+/// for 30-140 ms now and then, in the middle of a frame or by waking it late.
+/// macOS: a real-time thread, as for audio (one that uses more than it asks
+/// for goes back to normal priority, so it can't lock up the system).
+#[cfg(target_os = "macos")]
+fn raise_priority() {
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    /// `thread_time_constraint_policy`, in Mach time units.
+    #[repr(C)]
+    struct TimeConstraint {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn pthread_self() -> *mut std::ffi::c_void;
+        fn pthread_mach_thread_np(thread: *mut std::ffi::c_void) -> u32;
+        fn thread_policy_set(
+            thread: u32,
+            flavor: u32,
+            policy: *const TimeConstraint,
+            count: u32,
+        ) -> i32;
+    }
+    // SAFETY: libSystem calls with their documented signatures, on the
+    // calling thread; `count` is the policy's size in 32-bit words.
+    let err = unsafe {
+        let mut tb = Timebase { numer: 0, denom: 0 };
+        if mach_timebase_info(&mut tb) != 0 || tb.numer == 0 {
+            return;
+        }
+        let ms = |ms: u64| (ms * 1_000_000 * tb.denom as u64 / tb.numer as u64) as u32;
+        let policy = TimeConstraint {
+            period: ms(16),
+            computation: ms(6),
+            constraint: ms(12),
+            preemptible: 1,
+        };
+        thread_policy_set(
+            pthread_mach_thread_np(pthread_self()),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &policy,
+            4,
+        )
+    };
+    if err != 0 {
+        eprintln!("emulation thread stays at normal priority (error {err})");
+    }
+}
+
+#[cfg(windows)]
+fn raise_priority() {
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    // SAFETY: kernel32 calls with their documented signatures, on the
+    // calling thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// Linux needs a privilege for this.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn raise_priority() {}
+
 const TITLE: &str = "Mindset — right-click or Ctrl+Shift+M: menu, click: capture mouse";
 const TITLE_HOVER: &str = "Mindset — Ctrl+Shift+M: menu";
 const TITLE_CAPTURED: &str =
@@ -632,6 +709,7 @@ pub fn run(
     let mut overlay = shown.clone();
     std::thread::scope(|sc| -> Result<(), String> {
         let emu = sc.spawn(|| {
+            raise_priority();
             let r = emulate(
                 &shared, &frame_no, &stop, &paused, frames, sink, video_in, &new_video, wav,
             );
