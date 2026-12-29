@@ -51,6 +51,17 @@ publishes them as a release. The first start asks for the system ROM and remembe
 packages are not signed by Apple or Microsoft, so both systems warn the first time
 (see `packaging/README.txt`).
 
+## In a web browser
+
+`web/build.py` compiles the machine to WebAssembly and puts it into one page, `dist/mindset.html`,
+that also works offline. It needs Python 3 and `rustup target add wasm32-unknown-unknown`. A built
+copy is [online](https://thepublicer.github.io/mindset_computer_doc/tools/emulator.html).
+
+The page has two floppies (changes are kept when you save the disk as an `.img`), two cartridges,
+sound with the stereo module, mouse, gamepads and a joystick for touch screens. It asks for the
+system ROM and remembers it in the browser. The hard disk, RS-232, genlock and composite view are
+only in the program. `crates/mindset-web` is the part between the page and `crates/mindset`.
+
 ## Run
 
 ROMs are not included (see `roms/README.md`).
@@ -170,6 +181,7 @@ the sound.
 | `crates/mcs48` | MCS-48 / UPI-41A microcontroller core |
 | `crates/mindset` | Board: memory/I/O decode, cartridges, SASI, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
 | `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, gamepads (GameController / gilrs), WAV writer |
+| `crates/mindset-web`, `web/` | The same machine for a web page |
 
 See `docs/ACCURACY.md` for the timing model and known gaps, and `docs/todo.md` for what is left.
 

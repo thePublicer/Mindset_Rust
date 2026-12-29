@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mindset Emulator</title>
+<style>
+:root { --case: #e4e2db; --panel: #f4f3ef; --ink: #22252b; --soft: #5d626c; --line: #c3c0b6;
+  --accent: #a3126f; --on-accent: #fff; --screen: #0a0d14; color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root { --case: #1d1f24; --panel: #282b32; --ink: #eceae4;
+  --soft: #a9adb6; --line: #444852; --accent: #ff7fce; --on-accent: #22101b; color-scheme: dark; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--case); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; letter-spacing: -.01em; }
+h2 { font-size: 15px; margin: 0 0 10px; }
+p { margin: 0; } .soft { color: var(--soft); } a { color: var(--accent); }
+.home { float: right; margin-left: 12px; }
+button, select, input { font: inherit; color: inherit; }
+button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; touch-action: manipulation; }
+button:hover:enabled { border-color: var(--ink); } button:disabled { opacity: .45; cursor: default; }
+button.main { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+button[aria-pressed=true] { background: var(--ink); color: var(--case); border-color: var(--ink); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#box { position: relative; margin: 18px 0 12px; background: #000; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+#box:focus-within { box-shadow: 0 0 0 3px var(--accent); }
+#screen { display: block; width: 100%; aspect-ratio: 752 / 480; background: #000; outline: none; }
+#box:fullscreen { border-radius: 0; box-shadow: none; } #box:fullscreen #screen { width: min(100vw, 100vh * 752 / 480); }
+#welcome { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; padding: 16px; text-align: center; color: #eceae4; background: var(--screen); overflow: auto; }
+#welcome a { color: #ff7fce; } #welcome button { background: #ff7fce; color: #22101b; } #welcome p { max-width: 46ch; }
+#status { min-height: 1.5em; margin: 12px 0 18px; } #status.bad { color: var(--accent); font-weight: 600; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; margin-bottom: 14px; }
+fieldset { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px 14px 14px; margin: 0; min-width: 0; }
+fieldset button { background: var(--case); } legend { font-weight: 600; padding: 0 4px; }
+.slot { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-top: 8px; }
+.slot .file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot .row { gap: 4px; flex-wrap: nowrap; } .slot button { padding: 4px 9px; }
+select, input[type=text] { background: var(--case); border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; min-width: 0; }
+#lights { display: inline-flex; gap: 6px; } #lights i { width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--line); }
+#lights i.on:nth-child(1) { background: #e8c400; } #lights i.on:nth-child(2) { background: #2fae4e; } #lights i.on:nth-child(3) { background: #e0383e; }
+#pad { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 14px; user-select: none; -webkit-user-select: none; }
+#cross { display: grid; grid-template-columns: repeat(3, 54px); grid-auto-rows: 54px; gap: 4px; }
+#pad button { min-width: 54px; min-height: 54px; touch-action: none; padding: 0; }
+#pad .fire button { border-radius: 50%; width: 64px; height: 64px; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; } dt { font-weight: 600; } dd { margin: 0; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <p class="home"><a href="start.html" target="_blank">All tools</a></p>
+  <h1>Mindset Emulator</h1>
+  <p class="soft">A 1984 Mindset in your browser. Your files stay on your computer.</p>
+
+  <div id="box">
+    <canvas id="screen" width="752" height="480" tabindex="0" role="application" aria-label="Screen of the Mindset. While it has the focus, all keys go to the Mindset. Ctrl+Shift+G leaves it."></canvas>
+    <div id="welcome">
+      <p>The Mindset needs its own system program. We may not give it away, so please choose your copy: <b>boot.rom</b>, or the five ROM files together.</p>
+      <button class="main" id="rom">Choose ROM</button>
+      <p><small>This browser remembers it. <a href="https://github.com/thePublicer/mindset_computer_doc/blob/main/docs/emulator-guide.md#the-roms" target="_blank">About the ROM files</a></small></p>
+    </div>
+  </div>
+  <div class="row">
+    <button id="pause" disabled>Pause</button>
+    <button id="reset" disabled>Restart</button>
+    <button id="mute" aria-pressed="false">Mute</button>
+    <button id="grab" disabled>Use mouse</button>
+    <button id="full" disabled>Full screen</button>
+    <button id="shot" disabled>Save picture</button>
+    <span id="lights" role="img" aria-label="Lights of the Mindset: yellow, green, red"><i></i><i></i><i></i></span>
+  </div>
+  <p id="status" role="status" class="soft"></p>
+
+  <div id="pad" hidden>
+    <div id="cross">
+      <span></span><button data-joy="1" aria-label="Joystick up">▲</button><span></span>
+      <button data-joy="4" aria-label="Joystick left">◀</button><span></span><button data-joy="8" aria-label="Joystick right">▶</button>
+      <span></span><button data-joy="2" aria-label="Joystick down">▼</button><span></span>
+    </div>
+    <div class="row fire"><button data-joy="16" aria-label="Joystick button 1">1</button><button data-joy="32" aria-label="Joystick button 2">2</button></div>
+  </div>
+
+  <div class="cols">
+    <fieldset><legend>Disks and cartridges</legend><div id="slots"></div>
+      <p class="soft" style="margin-top:10px">Or drop a file on this page. No program at hand? Try <a href="https://github.com/thePublicer/mindset_computer_doc/releases/tag/games-1.0" target="_blank">three small games</a>.</p></fieldset>
+    <fieldset><legend>Machine</legend>
+      <div class="slot"><label for="ram">Memory</label><select id="ram"><option value="0">As built<option value="384">384 KB<option value="512">512 KB</select></div>
+      <div class="slot"><label for="stereo">Sound</label><select id="stereo"><option value="">One chip<option value="1">With stereo module</select></div>
+      <div class="slot"><label for="ports">Ports</label><select id="ports"><option value="">Joystick A, mouse B<option value="1">Mouse A, joystick B</select></div>
+      <div class="slot"><label for="arrows">Arrow keys</label><select id="arrows"><option value="">Are keys<option value="1">Move the joystick</select></div>
+      <div class="row" style="margin-top:12px"><button id="other">Other ROM</button><button id="forget" hidden>Forget ROM and settings</button></div>
+    </fieldset>
+  </div>
+  <fieldset><legend>Keyboard</legend>
+    <form id="typing" class="row" style="margin-bottom:12px"><label for="line">Type a line</label><input type="text" id="line" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1"><button>Send</button>
+      <button type="button" data-char="27">Esc</button><button type="button" data-char="32">Space</button></form>
+    <dl class="soft">
+      <dt>Click the screen</dt><dd>Your keyboard now belongs to the Mindset</dd>
+      <dt>Ctrl+Shift+G</dt><dd>Get the keyboard and the mouse back</dd>
+      <dt>Alt+F11, Alt+F12</dt><dd>System Configuration, Reset</dd>
+      <dt>Joystick</dt><dd>A gamepad works. Or set the arrow keys above: then <kbd>X</kbd> and <kbd>Z</kbd> are the buttons</dd>
+    </dl>
+  </fieldset>
+  <p class="soft" style="margin-top:14px">The machine waits while this page is in the background. This is <a href="https://github.com/thePublicer/Mindset_Rust" target="_blank">Mindset_Rust</a> @VERSION@, free software under the GPL. The program for Mac, Windows and Linux can do more: hard disks, serial port, genlock and a debugger.</p>
+  <input type="file" id="file" aria-label="File for the emulator" multiple hidden>
+</main>
+
+<script id="wasm" type="application/octet-stream">@WASM@</script>
+<script id="core">
+"use strict";
+// What needs no page: file kinds, the ROM set, the keyboard and the mouse.
+var MindsetPage = (function () {
+  const PARTS = [["1.7_lo.u60", 0x4000, 0x00474DC1], ["1.7_hi.u59", 0x4000, 0x1434AF10], ["253002-001.u17", 0x800, 0x69DA82C9],
+                 ["253006-001.u16", 0x800, 0x7BEA5EDD], ["kbd_v3.0.bin", 0x800, 0x1C6AA433]];
+  function crc32(d) {
+    let c = -1;
+    for (const b of d) { c ^= b; for (let i = 0; i < 8; i++) c = c >>> 1 ^ (c & 1 ? 0xEDB88320 : 0); }
+    return ~c >>> 0;
+  }
+  const isBoot = d => d.length === 0x9800 || d.length === 0x11800;
+  function joinRom(files) {                 // the five chips in any order, known by their checksums
+    const parts = PARTS.map(([name, size, crc]) => {
+      const f = files.find(f => f.length === size && crc32(f) === crc);
+      if (!f) throw Error(`${name} is missing, or it is another version`);
+      return f;
+    });
+    const out = new Uint8Array(0x9800);
+    for (let i = 0; i < 0x4000; i++) { out[2 * i] = parts[0][i]; out[2 * i + 1] = parts[1][i]; }
+    parts.slice(2).forEach((p, i) => out.set(p, 0x8000 + i * 0x800));
+    return out;
+  }
+  function kind(name, d) {                  // "rom", "disk", "cart" or an Error
+    const ext = (/\.([^.]*)$/.exec(name) || ["", ""])[1].toLowerCase();
+    if (isBoot(d) && !["img", "ima", "dsk", "imd"].includes(ext)) return "rom";
+    if (["img", "ima", "dsk", "imd"].includes(ext)) return "disk";
+    if (["com", "exe"].includes(ext)) throw Error(`${name} is a program. Put it on a cartridge or a disk first, with the Cartridge Builder or the Disk Builder`);
+    if (ext === "zip") throw Error(`${name}: unpack the ZIP file first`);
+    if (ext === "bin" || ext === "rom") {
+      if (d.length > 0x20000) throw Error(`${name}: a cartridge holds 128 KB at most`);
+      return "cart";
+    }
+    throw Error(`${name}: not a disk image (.img, .imd, .dsk), a cartridge (.bin) or a boot.rom`);
+  }
+  // KeyboardEvent.code -> row and column of the Mindset's keyboard (crates/mindset/src/keyboard.rs)
+  const KEYS = {}, at = (row, col, names) => names.split(" ").forEach((n, i) => { if (n !== "-") KEYS[n] = [row, col + i]; });
+  at(0, 0, "Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9");
+  at(1, 0, "F9 F10 - Pause F11 F12 Escape Digit1");
+  at(2, 0, "F1 F2 F3 F4 F5 F6 F7 F8");
+  at(3, 0, "Digit0 Minus Equal Backquote Backslash Insert PageUp -");
+  at(4, 0, "Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU");
+  at(5, 0, "KeyI KeyO KeyP BracketLeft BracketRight Backspace Delete PageDown CapsLock");
+  at(6, 1, "ControlLeft KeyA KeyS KeyD KeyF KeyG KeyH");
+  at(7, 0, "KeyJ KeyK KeyL Semicolon Quote Enter Home ArrowUp");
+  at(8, 0, "End AltLeft ShiftLeft KeyZ KeyX KeyC KeyV KeyB");
+  at(9, 0, "KeyN KeyM Comma Period Slash ShiftRight PrintScreen ArrowLeft ScrollLock");
+  at(10, 0, "ArrowDown ArrowRight Space");
+  KEYS.ControlRight = KEYS.ControlLeft; KEYS.AltRight = KEYS.AltLeft; KEYS.NumpadEnter = KEYS.Enter;
+
+  // A key that goes down and up within one picture would never be seen: hold each for a few.
+  const HOLD = 3;
+  function keyboard(send) {
+    const down = new Map();                 // code -> {since, up}
+    const release = code => {
+      down.delete(code);
+      const [r, c] = KEYS[code];
+      if (![...down.keys()].some(k => KEYS[k][0] === r && KEYS[k][1] === c)) send(r, c, false);
+    };
+    return {
+      press(code, frame) {
+        if (!KEYS[code]) return false;
+        if (!down.has(code) || down.get(code).up) { down.set(code, {since: frame, up: false}); send(...KEYS[code], true); }
+        return true;
+      },
+      lift(code) { if (down.has(code)) down.get(code).up = true; return code in KEYS; },
+      tick(frame) { for (const [code, k] of [...down]) if (k.up && frame - k.since >= HOLD) release(code); },
+      clear() { for (const code of [...down.keys()]) release(code); },
+    };
+  }
+  // Movement in dots -> steps of the mouse. The Mindset's keyboard loses single steps left or
+  // up, so they wait a moment for a second one (Pairs in crates/mindset-emu/src/window.rs).
+  function mouse() {
+    let x = 0, y = 0, heldX = 0, heldY = 0, age = 0;
+    const cut = v => Math.max(-127, Math.min(127, Math.trunc(v)));
+    return (dx, dy) => {
+      x += dx / 2; y += dy / 2;
+      const sx = heldX + cut(x), sy = heldY + cut(y);
+      x -= Math.trunc(x); y -= Math.trunc(y);
+      if ((sx || sy) && sx <= 0 && sx >= -1 && sy <= 0 && sy >= -1 && age < 4) { heldX = sx; heldY = sy; age++; return [0, 0]; }
+      heldX = heldY = age = 0;
+      return [sx, sy];
+    };
+  }
+  return {PARTS, KEYS, crc32, isBoot, joinRom, kind, keyboard, mouse};
+})();
+</script>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id), P = MindsetPage;
+const FPS = 59.94, LEAD = .07;              // seconds of sound made ahead
+const media = [null, null, null, null];     // names in drive A, drive B, cartridge 1, cartridge 2
+let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
+let ctx = null, gain = null, next = 0, muted = false, picked = null, slots = [];
+let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
+const steps = P.mouse(), keys = P.keyboard((r, c, d) => X.key(W, r, c, d));
+const g = $("screen").getContext("2d", {alpha: false});
+
+const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : "soft"; };
+const bytes = (at, n) => new Uint8Array(X.memory.buffer, at, n);
+const give = d => bytes(X.buffer(W, d.length), d.length).set(d);
+const store = {                             // may be forbidden or full: then nothing is remembered
+  get(k) { try { const t = localStorage.getItem("mindset-" + k); return t && Uint8Array.from(atob(t), c => c.charCodeAt(0)); } catch (e) { return null; } },
+  set(k, d) { try { localStorage.setItem("mindset-" + k, btoa(Array.from(d, b => String.fromCharCode(b)).join(""))); return true; } catch (e) { return false; } },
+  drop(k) { try { localStorage.removeItem("mindset-" + k); } catch (e) { /* nothing to drop */ } },
+};
+
+// ---- the machine
+function clock() {
+  const d = new Date();
+  X.set_clock(W, d.getFullYear() % 100, d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds());
+}
+function keepSettings() {
+  if (frames > 600) store.set("nvram", bytes(X.get_nvram(W), 32).slice());     // the BIOS has read them by then
+}
+function powerOn() {
+  keepSettings();
+  keys.clear();
+  if (!ctx) {
+    ctx = new AudioContext();
+    gain = ctx.createGain();
+    gain.gain.value = muted ? 0 : 1;
+    gain.connect(ctx.destination);
+  }
+  ctx.resume();
+  give(rom);
+  if (!X.power_on(W, ctx.sampleRate, !!$("stereo").value, Number($("ram").value))) throw Error("not a boot.rom");
+  const saved = store.get("nvram");
+  if (saved && saved.length === 32) { give(saved); X.set_nvram(W); }
+  clock();
+  frames = next = 0;
+  $("welcome").hidden = true;
+  for (const id of ["pause", "reset", "grab", "full", "shot"]) $(id).disabled = false;
+  $("forget").hidden = !store.get("rom");
+  pause(false);
+  if (!running) { running = true; requestAnimationFrame(loop); }
+  say(rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it");
+}
+function toScreen() {                       // give it the keyboard, and show it
+  $("screen").focus({preventScroll: true});
+  $("box").scrollIntoView({block: "nearest"});
+}
+function useRom(d) {
+  rom = d;
+  if (!store.set("rom", d)) store.drop("rom");
+  powerOn();
+  toScreen();
+}
+const seconds = () => ctx.state === "running" ? ctx.currentTime : performance.now() / 1000;
+let source = "";
+function loop() {
+  requestAnimationFrame(loop);
+  if (paused) return;
+  let now = seconds();
+  if (source !== ctx.state || next < now - .1 || next > now + 1) next = now;    // started, woke up or fell behind
+  source = ctx.state;
+  let ran = 0;
+  for (; next < now + LEAD && ran < 4; ran++) {
+    readGamepad();
+    X.joystick(W, padBits | keyBits | gameBits);
+    const [dx, dy] = steps(moveX, moveY);
+    moveX = moveY = 0;
+    X.mouse(W, dx, dy, !!(buttons & 1), !!(buttons & 2));
+    X.run_frame(W);
+    keys.tick(++frames);
+    const n = X.sound_len(W);
+    if (ctx.state === "running" && n) {
+      const from = new Int16Array(X.memory.buffer, X.sound(W), n * 2), buffer = ctx.createBuffer(2, n, ctx.sampleRate);
+      for (let side = 0; side < 2; side++) {
+        const to = buffer.getChannelData(side);
+        for (let i = 0; i < n; i++) to[i] = from[2 * i + side] / 32768;
+      }
+      const s = ctx.createBufferSource();
+      s.buffer = buffer;
+      s.connect(gain);
+      s.start(next);
+      next += n / ctx.sampleRate;
+    } else next += 1 / FPS;
+  }
+  if (!ran) return;
+  draw();
+  if (frames % 15 < ran) refreshSlots();
+  if (frames % 600 < ran) keepSettings();
+}
+function draw() {
+  const size = X.width() * X.height() * 4;
+  g.putImageData(new ImageData(new Uint8ClampedArray(X.memory.buffer, X.picture(W), size), X.width(), X.height()), 0, 0);
+}
+function pause(on) {
+  paused = on;
+  $("pause").textContent = on ? "Go on" : "Pause";
+  $("pause").setAttribute("aria-pressed", on);
+}
+$("pause").onclick = () => { ctx.resume(); pause(!paused); };
+$("reset").onclick = () => { powerOn(); toScreen(); };
+$("mute").onclick = () => {
+  muted = !muted;
+  if (gain) gain.gain.value = muted ? 0 : 1;
+  $("mute").setAttribute("aria-pressed", muted);
+};
+$("full").onclick = () => {
+  const box = $("box"), go = box.requestFullscreen || box.webkitRequestFullscreen;
+  if (!go) return say("This browser has no full screen for pages", true);
+  Promise.resolve(go.call(box)).catch(e => say(e.message, true));
+  $("screen").focus();
+};
+$("shot").onclick = () => $("screen").toBlob(b => save(b, "mindset.png"));
+$("ram").onchange = $("stereo").onchange = () => { if (rom) say("Press Restart to use the new setting"); };
+$("ports").onchange = () => { if (X) X.mouse_on_a(W, !!$("ports").value); };
+
+// ---- keyboard, mouse and joystick
+const JOY = {ArrowUp: 1, ArrowDown: 2, ArrowLeft: 4, ArrowRight: 8, KeyX: 16, KeyZ: 32};
+const leave = () => { keys.clear(); keyBits = buttons = 0; };
+$("screen").onkeydown = e => {
+  if (e.ctrlKey && e.shiftKey && e.code === "KeyG") {
+    e.preventDefault();
+    freeMouse();
+    leave();
+    return $("pause").focus();
+  }
+  if (e.metaKey) return leave();            // a shortcut of the browser; its key-up may never come
+  if ($("arrows").value && JOY[e.code]) { keyBits |= JOY[e.code]; return e.preventDefault(); }
+  if (keys.press(e.code, frames)) e.preventDefault();
+};
+$("screen").onkeyup = e => {
+  if (JOY[e.code]) keyBits &= ~JOY[e.code];
+  if (keys.lift(e.code)) e.preventDefault();
+};
+$("screen").onblur = leave;
+let hover = false;                          // without capture: movement over the screen counts
+const hasMouse = () => hover || !!document.pointerLockElement;
+function mouseText() {
+  $("grab").textContent = hover ? "Mouse back" : "Use mouse";
+  $("screen").style.cursor = hover ? "none" : "";
+  say(!hasMouse() ? "You have your mouse back" : hover ? "Over the screen, your mouse now belongs to the Mindset. Ctrl+Shift+G gives it back"
+    : "The Mindset has your mouse. Press Esc or Ctrl+Shift+G to get it back");
+}
+function freeMouse() {
+  buttons = 0;
+  if (document.pointerLockElement) document.exitPointerLock();
+  if (hover) { hover = false; mouseText(); }
+}
+$("grab").onclick = async () => {
+  if (hover) return freeMouse();
+  toScreen();
+  try {
+    await $("screen").requestPointerLock();
+  } catch (e) { hover = true; mouseText(); }
+};
+document.addEventListener("pointerlockerror", () => { if (!hover) { hover = true; mouseText(); } });     // Safari
+document.addEventListener("pointerlockchange", () => { buttons = 0; mouseText(); });
+const held = e => { if (hasMouse()) { buttons = e.buttons; e.preventDefault(); $("screen").focus({preventScroll: true}); } };
+$("screen").onmousemove = e => { if (hasMouse()) { moveX += e.movementX; moveY += e.movementY; } };
+$("screen").onmouseleave = () => { buttons = 0; };
+$("screen").addEventListener("mousedown", held);
+$("screen").addEventListener("mouseup", held);
+$("screen").oncontextmenu = e => { if (hasMouse()) e.preventDefault(); };
+let gameBits = 0;
+function readGamepad() {
+  gameBits = 0;
+  for (const p of navigator.getGamepads ? navigator.getGamepads() : []) {
+    if (!p || !p.connected) continue;
+    const b = i => p.buttons[i] && p.buttons[i].pressed, [x = 0, y = 0] = p.axes;
+    if (y < -.5 || b(12)) gameBits |= 1;
+    if (y > .5 || b(13)) gameBits |= 2;
+    if (x < -.5 || b(14)) gameBits |= 4;
+    if (x > .5 || b(15)) gameBits |= 8;
+    if (b(0) || b(2) || b(5) || b(7)) gameBits |= 16;
+    if (b(1) || b(3) || b(4) || b(6)) gameBits |= 32;
+  }
+}
+$("pad").hidden = !matchMedia("(pointer: coarse)").matches;
+document.querySelectorAll("[data-joy]").forEach(b => {
+  const bit = Number(b.dataset.joy);
+  b.onpointerdown = e => { e.preventDefault(); b.setPointerCapture(e.pointerId); padBits |= bit; };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => { padBits &= ~bit; };
+  b.oncontextmenu = e => e.preventDefault();
+});
+$("typing").onsubmit = e => {
+  e.preventDefault();
+  for (const c of $("line").value + "\n") X.type_char(W, c.codePointAt(0));
+  $("line").value = "";
+};
+document.querySelectorAll("[data-char]").forEach(b => b.onclick = () => X.type_char(W, Number(b.dataset.char)));
+
+// ---- files
+function save(blob, name) {
+  const a = document.createElement("a"), url = URL.createObjectURL(blob);
+  a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+["Drive A", "Drive B", "Cartridge 1", "Cartridge 2"].forEach((title, i) => {
+  const row = document.createElement("div");
+  row.className = "slot";
+  row.innerHTML = `<span>${title}</span><span class="file"></span><span class="row"><button>Open</button><button>Save</button><button>Take out</button></span>`;
+  const [open, keep, out] = row.querySelectorAll("button");
+  for (const [b, what] of [[open, "Open a file for"], [keep, "Save"], [out, "Take out"]]) b.setAttribute("aria-label", `${what} ${title}`);
+  open.onclick = () => pick([i]);
+  keep.onclick = () => {
+    const at = X.read_disk(W, i), n = X.out_len(W);
+    if (!n) return say("This disk has a special format that cannot be saved here", true);
+    save(new Blob([bytes(at, n).slice()]), media[i].replace(/\.[^.]*$/, "") + ".img");
+    refreshSlots();
+  };
+  out.onclick = () => {
+    if (i < 2 && X.disk_changed(W, i) && !confirm("The Mindset has written to this disk. Take it out without saving?")) return;
+    if (i < 2) X.eject_disk(W, i); else X.eject_cartridge(W, i - 2);
+    media[i] = null;
+    refreshSlots();
+    if (i > 1 && rom) powerOn();
+  };
+  $("slots").append(row);
+  slots.push({file: row.children[1], keep, out});
+});
+function refreshSlots() {
+  slots.forEach((s, i) => {
+    const changed = i < 2 && X.disk_changed(W, i), text = media[i] ? (changed ? "* " : "") + media[i] : "empty";
+    if (s.file.textContent !== text) { s.file.textContent = text; s.file.title = changed ? "Changed by the Mindset, not saved yet" : text; }
+    s.keep.hidden = i > 1 || !media[i];
+    s.out.hidden = !media[i];
+  });
+  const on = X.lights(W);
+  [...$("lights").children].forEach((l, i) => l.classList.toggle("on", !!(on >> i & 1)));
+}
+function pick(where) { picked = where; $("file").value = ""; $("file").click(); }
+$("rom").onclick = $("other").onclick = () => pick("rom");
+$("file").onchange = e => openFiles([...e.target.files], picked);
+async function openFiles(files, where) {
+  try {
+    const all = [];
+    for (const f of files) {
+      if (f.size > 5e6) throw Error(`${f.name} is too big for a disk or a cartridge`);
+      all.push({name: f.name, data: new Uint8Array(await f.arrayBuffer())});
+    }
+    if (!all.length) return;
+    if (where === "rom" || all.length === P.PARTS.length && all.every(f => f.data.length <= 0x4000)) {
+      const whole = all.find(f => P.isBoot(f.data));
+      return useRom(whole ? whole.data : P.joinRom(all.map(f => f.data)));
+    }
+    let restart = false;
+    for (const {name, data} of all) {
+      const kind = P.kind(name, data);
+      if (kind === "rom") { useRom(data); continue; }
+      const mine = kind === "disk" ? [0, 1] : [2, 3];
+      let slot = where && where[0];
+      if (slot === undefined || slot === null) slot = mine.find(i => !media[i]) ?? mine[0];
+      if (!mine.includes(slot)) throw Error(`${name} is a ${kind === "disk" ? "disk" : "cartridge"}, and does not fit there`);
+      if (kind === "disk") {
+        if (X.disk_changed(W, slot) && !confirm("The Mindset has written to the disk in this drive. Replace it without saving?")) continue;
+        give(data); X.insert_disk(W, slot);
+        restart = restart || frames < 600 || !media[slot] && !slot;
+      } else { give(data); X.insert_cartridge(W, slot - 2); restart = true; }
+      media[slot] = name;
+    }
+    refreshSlots();
+    if (!rom) return say(store.get("rom") ? "Now switch on" : "Now choose the ROM");
+    if (restart) powerOn();
+    toScreen();
+  } catch (e) { say(e.message, true); }
+}
+addEventListener("dragover", e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
+addEventListener("drop", e => { if (e.dataTransfer.files.length) { e.preventDefault(); openFiles([...e.dataTransfer.files], null); } });
+$("forget").onclick = () => {
+  store.drop("rom"); store.drop("nvram");
+  frames = 0;                               // do not save the settings again
+  $("forget").hidden = true;
+  if (!rom) return location.reload();       // to ask for the ROM again
+  say("Forgotten. The machine runs on until you close the page");
+};
+addEventListener("beforeunload", e => { if (X && (X.disk_changed(W, 0) || X.disk_changed(W, 1))) e.preventDefault(); });
+addEventListener("pagehide", () => { if (rom && X && !$("forget").hidden) keepSettings(); });
+
+(async () => {
+  try {
+    const code = Uint8Array.from(atob($("wasm").textContent.trim()), c => c.charCodeAt(0));
+    X = (await WebAssembly.instantiate(code, {})).instance.exports;
+    W = X.create();
+    refreshSlots();
+    const kept = store.get("rom");
+    if (kept && P.isBoot(kept)) {           // sound may only start after a click
+      $("welcome").querySelector("p").textContent = "Your ROM is ready.";
+      $("rom").textContent = "Switch on";
+      $("rom").onclick = () => useRom(kept);
+      $("forget").hidden = false;
+    }
+  } catch (e) { say("This browser cannot run the emulator: " + e.message, true); }
+})();
+</script>
+</body>
+</html>

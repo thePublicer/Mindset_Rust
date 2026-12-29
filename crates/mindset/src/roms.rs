@@ -52,13 +52,18 @@ impl RomSet {
     /// Load a MiSTer `boot.rom`.
     pub fn from_boot_rom(p: &Path) -> Result<Self, RomError> {
         let d = read(p)?;
+        Self::from_boot_bytes(&d).ok_or_else(|| RomError::BadSize(p.display().to_string(), d.len()))
+    }
+
+    /// The same from memory; `None` if the size is wrong.
+    pub fn from_boot_bytes(d: &[u8]) -> Option<Self> {
         let bios_len = match d.len() {
             0x9800 => 0x8000,
             0x11800 => 0x10000,
-            n => return Err(RomError::BadSize(p.display().to_string(), n)),
+            _ => return None,
         };
         let m = &d[bios_len..];
-        Ok(RomSet {
+        Some(RomSet {
             bios: d[..bios_len].to_vec(),
             sys_mcu: m[0..0x800].to_vec(),
             snd_mcu: m[0x800..0x1000].to_vec(),

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/i186", "crates/mcs48", "crates/mindset", "crates/mindset-emu"]
+members = ["crates/i186", "crates/mcs48", "crates/mindset", "crates/mindset-emu", "crates/mindset-web"]
 
 [workspace.package]
 version = "0.1.3"

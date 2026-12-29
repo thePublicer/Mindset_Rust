@@ -677,6 +677,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindset-web"
+version = "0.1.3"
+dependencies = [
+ "mindset",
+]
+
+[[package]]
 name = "minifb"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
