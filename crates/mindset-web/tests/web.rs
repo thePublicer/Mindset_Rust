@@ -51,6 +51,13 @@ fn boots_and_keeps_disks() {
     assert!(w.instructions() > 100_000);
     read_disk(&mut w, 0);
     assert_eq!(out_len(&w), 368_640);
+    record(&mut w, true);
+    run_frame(&mut w);
+    read_midi(&mut w);
+    assert!(w.output().starts_with(b"MThd") && record_len(&w) == 0);
+    record(&mut w, false);
+    read_midi(&mut w);
+    assert_eq!(out_len(&w), 0);
     get_nvram(&mut w);
     assert_eq!(out_len(&w), 32);
 }

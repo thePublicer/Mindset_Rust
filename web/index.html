@@ -68,6 +68,7 @@ dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 
     <button id="grab" disabled>Use mouse</button>
     <button id="full" disabled>Full screen</button>
     <button id="shot" disabled>Save picture</button>
+    <button id="record" aria-pressed="false" disabled>Record notes</button>
     <span id="lights" role="img" aria-label="Lights of the Mindset: yellow, green, red"><i></i><i></i><i></i></span>
   </div>
   <p id="status" role="status" class="soft"></p>
@@ -236,7 +237,7 @@ const $ = id => document.getElementById(id), P = MindsetPage;
 const FPS = 59.94, LEAD = .07;              // seconds of sound made ahead
 const media = [null, null, null, null];     // names in drive A, drive B, cartridge 1, cartridge 2
 let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
-let ctx = null, gain = null, next = 0, muted = false, picked = null, slots = [];
+let ctx = null, gain = null, next = 0, muted = false, recording = false, picked = null, slots = [];
 const hints = ["", ""];                     // about a program in each cartridge slot
 let tried = null;                           // a disk of the Disk Builder: {slot, starts}
 let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
@@ -270,14 +271,16 @@ function powerOn() {
     gain.connect(ctx.destination);
   }
   ctx.resume();
+  if (recording && X.record_len(W)) saveNotes();
   give(rom);
   if (!X.power_on(W, ctx.sampleRate, !!$("stereo").value, Number($("ram").value))) throw Error("not a boot.rom");
   const saved = store.get("nvram");
   if (saved && saved.length === 32) { give(saved); X.set_nvram(W); }
   clock();
+  if (recording) X.record(W, true);
   frames = next = 0;
   $("welcome").hidden = true;
-  for (const id of ["pause", "reset", "grab", "full", "shot"]) $(id).disabled = false;
+  for (const id of ["pause", "reset", "grab", "full", "shot", "record"]) $(id).disabled = false;
   $("forget").hidden = !store.get("rom");
   pause(false);
   if (!running) { running = true; requestAnimationFrame(loop); }
@@ -352,6 +355,19 @@ $("full").onclick = () => {
   $("screen").focus();
 };
 $("shot").onclick = () => $("screen").toBlob(b => save(b, "mindset.png"));
+function saveNotes() {
+  const at = X.read_midi(W);
+  save(new Blob([new Uint8Array(X.memory.buffer, at, X.out_len(W)).slice()], {type: "audio/midi"}), "mindset.mid");
+}
+$("record").onclick = () => {
+  const n = recording ? X.record_len(W) : 0;
+  if (n) saveNotes();
+  recording = !recording;
+  X.record(W, recording);
+  $("record").textContent = recording ? "Stop and save" : "Record notes";
+  $("record").setAttribute("aria-pressed", recording);
+  say(recording ? "Recording the notes that the sound chip plays" : n ? `Saved ${n} note${n === 1 ? "" : "s"} as mindset.mid` : "The sound chip played no notes, so there is nothing to save");
+};
 $("ram").onchange = $("stereo").onchange = () => { if (rom) say("Press Restart to use the new setting"); };
 $("ports").onchange = () => { if (X) X.mouse_on_a(W, !!$("ports").value); };
 

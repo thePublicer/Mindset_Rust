@@ -3,6 +3,7 @@
 use i186::I186;
 
 use crate::board::Board;
+use crate::notes::Recorder;
 use crate::roms::RomSet;
 use crate::timing::*;
 
@@ -43,6 +44,8 @@ pub struct Machine {
     drq_state: [bool; 2],
     /// Optional per-instruction trace callback threshold (instructions).
     pub trace: bool,
+    /// Writes down the notes that play, if there is one.
+    pub recorder: Option<Box<Recorder>>,
 }
 
 impl Machine {
@@ -69,6 +72,7 @@ impl Machine {
             int_state: [false; 4],
             drq_state: [false; 2],
             trace: false,
+            recorder: None,
         };
         m.reset();
         m
@@ -90,6 +94,11 @@ impl Machine {
         self.board.now
     }
 
+    /// Begin to write down the notes that play.
+    pub fn record(&mut self) {
+        self.recorder = Some(Box::new(Recorder::new(self.board.now)));
+    }
+
     /// Execute one CPU step and bring the board up to date.
     #[inline]
     pub fn step(&mut self) -> u32 {
@@ -100,6 +109,10 @@ impl Machine {
         self.board.now += c as u64 * TU_CPU;
         let now = self.board.now;
         self.board.sync(now);
+        if let Some(r) = &mut self.recorder {
+            let b = &self.board;
+            r.watch(now, &b.snd, b.stereo_en.then_some(&b.stereo));
+        }
         if std::mem::take(&mut self.board.iotrap.nmi) {
             self.cpu.cpu.nmi = true;
         }

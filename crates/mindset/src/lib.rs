@@ -12,6 +12,7 @@ pub mod gcp;
 pub mod iotrap;
 pub mod keyboard;
 pub mod machine;
+pub mod notes;
 pub mod roms;
 pub mod rs232;
 pub mod sasi;

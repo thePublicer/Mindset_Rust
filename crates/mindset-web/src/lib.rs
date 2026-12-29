@@ -282,6 +282,30 @@ pub extern "C" fn sound_len(w: &Web) -> usize {
     w.sound.len()
 }
 
+/// Begin to write down the notes that play, or stop and forget them.
+#[no_mangle]
+pub extern "C" fn record(w: &mut Web, on: bool) {
+    if on {
+        w.m.record();
+    } else {
+        w.m.recorder = None;
+    }
+}
+
+/// How many notes the recording has.
+#[no_mangle]
+pub extern "C" fn record_len(w: &Web) -> usize {
+    w.m.recorder.as_ref().map_or(0, |r| r.len())
+}
+
+/// The recording as a MIDI file. It goes on after this.
+#[no_mangle]
+pub extern "C" fn read_midi(w: &mut Web) -> *const u8 {
+    let now = w.m.now();
+    w.output = w.m.recorder.as_ref().map_or(Vec::new(), |r| r.midi(now));
+    w.output.as_ptr()
+}
+
 /// Processor instructions since power-on, to compare with other builds.
 #[no_mangle]
 pub extern "C" fn instructions(w: &Web) -> f64 {

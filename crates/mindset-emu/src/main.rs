@@ -106,6 +106,8 @@ Run mode:
   --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
                         It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
+  --midi <file>         Write down the notes that the sound chip plays, as a MIDI
+                        file: one channel per voice, noise as a drum
   --composite           Show the composite (TV) output: NTSC colour encoded and
                         decoded, so fine patterns make artifact colours, steady with
                         fixed phase (INT EEh AH=06h AL bit 3), else alternating
@@ -190,6 +192,7 @@ struct Args {
     /// Where the menu saves the settings.
     settings: PathBuf,
     wav: Option<PathBuf>,
+    midi: Option<PathBuf>,
     trace: bool,
     trace_from: Option<u64>,
     io_log: bool,
@@ -258,6 +261,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         volume: 100,
         settings: settings::default_path(),
         wav: None,
+        midi: None,
         trace: false,
         trace_from: None,
         io_log: false,
@@ -391,6 +395,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     .ok_or("--beeper-hz: expected 0-20000")?
             }
             "--wav" => a.wav = Some(val("--wav")?.into()),
+            "--midi" => a.midi = Some(val("--midi")?.into()),
             "--trace" => a.trace = true,
             "--trace-from" => {
                 a.trace_from = Some(
@@ -804,6 +809,9 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    if args.midi.is_some() {
+        m.record();
+    }
     let start = Instant::now();
     if args.headless {
         let frames = args.frames.unwrap_or(300);
@@ -882,6 +890,10 @@ fn run() -> Result<(), String> {
     if let (Some(w), Some(p)) = (wav, &args.wav) {
         w.finish().map_err(|e| format!("{}: {e}", p.display()))?;
         eprintln!("saved {}", p.display());
+    }
+    if let (Some(r), Some(p)) = (&m.recorder, &args.midi) {
+        std::fs::write(p, r.midi(m.now())).map_err(|e| format!("{}: {e}", p.display()))?;
+        eprintln!("saved {}: {} notes", p.display(), r.len());
     }
     if let Some(p) = &args.screenshot {
         save_png(p, m.frame()).map_err(|e| format!("{}: {e}", p.display()))?;
