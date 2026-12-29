@@ -44,6 +44,7 @@ select, input[type=text] { background: var(--case); border: 1px solid var(--line
 #pad button { min-width: 54px; min-height: 54px; touch-action: none; padding: 0; }
 #pad .fire button { border-radius: 50%; width: 64px; height: 64px; }
 dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; } dt { font-weight: 600; } dd { margin: 0; }
+#answer { margin-bottom: 14px; } #answer pre { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 14px; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -69,9 +70,16 @@ dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 
     <button id="full" disabled>Full screen</button>
     <button id="shot" disabled>Save picture</button>
     <button id="record" aria-pressed="false" disabled>Record notes</button>
+    <button id="why" title="For a program that no longer answers" disabled>Why did it stop?</button>
     <span id="lights" role="img" aria-label="Lights of the Mindset: yellow, green, red"><i></i><i></i><i></i></span>
   </div>
   <p id="status" role="status" class="soft"></p>
+  <fieldset id="answer" hidden><legend>Why did it stop?</legend>
+    <p id="answer-title" style="font-weight:600" tabindex="-1"></p>
+    <pre id="answer-text"></pre>
+    <div class="row"><button id="again">Ask again</button><button id="copy-answer">Copy</button><button id="close-answer">Close</button>
+      <a href="https://github.com/thePublicer/mindset_computer_doc/blob/main/docs/troubleshooting.md#a-program-does-not-run-correctly" target="_blank">What to do next</a></div>
+  </fieldset>
 
   <div id="pad" hidden>
     <div id="cross">
@@ -230,6 +238,305 @@ var MindsetPage = (function () {
   return {PARTS, KEYS, crc32, isBoot, joinRom, kind, cartridge, missingCalls, keyboard, mouse};
 })();
 </script>
+<script id="hang">
+"use strict";
+// Why did it stop? Explains what the processor does, from the steps that watch_steps, watch_way and watch_stray give.
+// The decoder and the names are those of tools/disasm.py in the documentation repository, whose tests compare them.
+var MindsetHang = (function () {
+  const R8 = "al cl dl bl ah ch dh bh".split(" "), R16 = "ax cx dx bx sp bp si di".split(" "), SEG = "es cs ss ds".split(" ");
+  const REGS = [...R16, ...SEG, "ip", "flags"];
+  const ALU = "add or adc sbb and sub xor cmp".split(" "), SHIFT = "rol ror rcl rcr shl shr ? sar".split(" ");
+  const JCC = "jo jno jb jae jz jnz jbe ja js jns jpe jpo jl jge jle jg".split(" "), EA = "bx+si bx+di bp+si bp+di si di bp bx".split(" ");
+  const PLAIN = {0x27: "daa", 0x2F: "das", 0x37: "aaa", 0x3F: "aas", 0x60: "pusha", 0x61: "popa", 0x90: "nop", 0x98: "cbw", 0x99: "cwd",
+    0x9B: "wait", 0x9C: "pushf", 0x9D: "popf", 0x9E: "sahf", 0x9F: "lahf", 0xC3: "ret", 0xC9: "leave", 0xCB: "retf", 0xCC: "int3", 0xCE: "into",
+    0xCF: "iret", 0xD7: "xlatb", 0xF4: "hlt", 0xF5: "cmc", 0xF8: "clc", 0xF9: "stc", 0xFA: "cli", 0xFB: "sti", 0xFC: "cld", 0xFD: "std"};
+  const STRING = {0x6C: "ins", 0x6E: "outs", 0xA4: "movs", 0xA6: "cmps", 0xAA: "stos", 0xAC: "lods", 0xAE: "scas"};
+  const hex = (n, digits = 1) => n.toString(16).toUpperCase().padStart(digits, "0");
+  const num = v => v < 10 ? String(v) : "0x" + v.toString(16);
+  const signed = (v, bits = 8) => v >> bits - 1 ? v - (1 << bits) : v;
+
+  // One 80186 instruction at data[pos], whose offset is ip: {size, name, args, text, target, far, imm}, or null
+  function decode(data, pos, ip) {
+    const start = pos, n = {size: 0, name: "", args: "", target: null, far: false, imm: null};
+    let over = "", rep = "", short = false;
+    const u8 = () => { if (pos >= data.length) { short = true; return 0; } return data[pos++]; };
+    const u16 = () => u8() | u8() << 8;
+    const modrm = (wide, size = "") => {    // [register, operand, is it a register]
+      const m = u8(), mod = m >> 6, reg = m >> 3 & 7, rm = m & 7;
+      if (mod === 3) return [reg, (wide ? R16 : R8)[rm], true];
+      let inner = EA[rm];
+      if (mod === 0 && rm === 6) inner = "0x" + u16().toString(16);
+      else if (mod) { const d = mod === 1 ? signed(u8()) : signed(u16(), 16); inner += (d < 0 ? "-" : "+") + num(Math.abs(d)); }
+      return [reg, `${size}[${over ? over + ":" : ""}${inner}]`, false];
+    };
+    const done = (name, args = "") => {
+      if (short) return null;
+      n.name = rep + name; n.args = args; n.size = pos - start; n.text = (n.name + " " + args).trim();
+      return n;
+    };
+    const near = (name, d) => { n.target = ip + pos - start + d & 0xFFFF; return done(name, "0x" + n.target.toString(16)); };
+    let op = u8();
+    while ([0x26, 0x2E, 0x36, 0x3E, 0xF0, 0xF2, 0xF3].includes(op)) {
+      if (op < 0x40) { if (over) return null; over = SEG[op >> 3 & 3]; }
+      else { if (rep) return null; rep = {0xF0: "lock ", 0xF2: "repne ", 0xF3: "rep "}[op]; }
+      op = u8();
+    }
+    const wide = op & 1, size = wide ? "word " : "byte ", regs = wide ? R16 : R8, imm = () => n.imm = wide ? u16() : u8();
+    let reg, rm, isReg;
+    if (op in PLAIN) return done(PLAIN[op], op === 0xD7 && over ? over + ":" : "");
+    if ((op & ~1) in STRING) {
+      if (rep === "rep " && [0xA6, 0xAE].includes(op & ~1)) rep = "repe ";
+      return done(STRING[op & ~1] + "bw"[wide], over ? over + ":" : "");
+    }
+    if (op < 0x40) {
+      if ((op & 7) >= 6) return op === 0x0F ? null : done(wide ? "pop" : "push", SEG[op >> 3]);
+      const name = ALU[op >> 3];
+      if ((op & 6) === 4) { imm(); return done(name, `${wide ? "ax" : "al"},${num(n.imm)}`); }
+      [reg, rm] = modrm(wide);
+      return done(name, op & 2 ? `${regs[reg]},${rm}` : `${rm},${regs[reg]}`);
+    }
+    if (op < 0x60) return done(["inc", "dec", "push", "pop"][op >> 3 & 3], R16[op & 7]);
+    if (op === 0x62) { [reg, rm, isReg] = modrm(1); return isReg ? null : done("bound", `${R16[reg]},${rm}`); }
+    if (op === 0x68) { n.imm = u16(); return done("push", num(n.imm)); }
+    if (op === 0x6A) return done("push", `byte ${signed(u8())}`);
+    if (op === 0x69 || op === 0x6B) { [reg, rm] = modrm(1); const v = op === 0x69 ? signed(u16(), 16) : signed(u8()); return done("imul", `${R16[reg]},${rm},${v}`); }
+    if (op >= 0x70 && op < 0x80) return near(JCC[op & 15], signed(u8()));
+    if (op >= 0x80 && op < 0x84) {
+      [reg, rm] = modrm(wide, size); n.imm = op === 0x81 ? u16() : u8();
+      return done(ALU[reg], `${rm},${op === 0x83 ? signed(n.imm) : num(n.imm)}`);
+    }
+    if (op >= 0x84 && op < 0x8C) {
+      [reg, rm] = modrm(wide);
+      return done(op < 0x86 ? "test" : op < 0x88 ? "xchg" : "mov", op >= 0x8A ? `${regs[reg]},${rm}` : `${rm},${regs[reg]}`);
+    }
+    if (op === 0x8C || op === 0x8E) {
+      [reg, rm] = modrm(1);
+      return reg > 3 || op === 0x8E && reg === 1 ? null : done("mov", op === 0x8E ? `${SEG[reg]},${rm}` : `${rm},${SEG[reg]}`);
+    }
+    if (op === 0x8D || op === 0xC4 || op === 0xC5) { [reg, rm, isReg] = modrm(1); return isReg ? null : done({0x8D: "lea", 0xC4: "les", 0xC5: "lds"}[op], `${R16[reg]},${rm}`); }
+    if (op === 0x8F) { [reg, rm] = modrm(1, "word "); return reg ? null : done("pop", rm); }
+    if (op > 0x90 && op < 0x98) return done("xchg", "ax," + R16[op & 7]);
+    if (op === 0x9A || op === 0xEA) {
+      const off = u16(), seg = u16();
+      n.target = [seg, off]; n.far = true;
+      return done(op === 0x9A ? "call" : "jmp", `0x${seg.toString(16)}:0x${off.toString(16)}`);
+    }
+    if (op >= 0xA0 && op < 0xA4) { const m = `[${over ? over + ":" : ""}0x${u16().toString(16)}]`, r = wide ? "ax" : "al"; return done("mov", op & 2 ? `${m},${r}` : `${r},${m}`); }
+    if (op === 0xA8 || op === 0xA9) { imm(); return done("test", `${wide ? "ax" : "al"},${num(n.imm)}`); }
+    if (op >= 0xB0 && op < 0xC0) { n.imm = op & 8 ? u16() : u8(); return done("mov", `${(op & 8 ? R16 : R8)[op & 7]},${num(n.imm)}`); }
+    if (op === 0xC0 || op === 0xC1 || op >= 0xD0 && op < 0xD4) {
+      [reg, rm] = modrm(wide, size); const by = op < 0xD0 ? num(u8()) : op & 2 ? "cl" : "1";
+      return reg === 6 ? null : done(SHIFT[reg], `${rm},${by}`);
+    }
+    if (op === 0xC2 || op === 0xCA) return done(op === 0xC2 ? "ret" : "retf", num(u16()));
+    if (op === 0xC6 || op === 0xC7) { [reg, rm] = modrm(wide, size); imm(); return reg ? null : done("mov", `${rm},${num(n.imm)}`); }
+    if (op === 0xC8) { const a = u16(), b = u8(); return done("enter", `${num(a)},${num(b)}`); }
+    if (op === 0xCD) { n.imm = u8(); return done("int", "0x" + n.imm.toString(16).padStart(2, "0")); }
+    if (op === 0xD4 || op === 0xD5) { const v = u8(); return done(op === 0xD4 ? "aam" : "aad", v === 10 ? "" : num(v)); }
+    if (op >= 0xD8 && op < 0xE0) { [reg, rm] = modrm(1); return done("esc", `${(op & 7) << 3 | reg},${rm}`); }
+    if (op >= 0xE0 && op < 0xE4) return near(["loopne", "loope", "loop", "jcxz"][op & 3], signed(u8()));
+    if (op >= 0xE4 && op < 0xE8) { n.imm = u8(); const r = wide ? "ax" : "al", p = "0x" + n.imm.toString(16); return op & 2 ? done("out", `${p},${r}`) : done("in", `${r},${p}`); }
+    if (op === 0xE8 || op === 0xE9) return near(op === 0xE8 ? "call" : "jmp", signed(u16(), 16));
+    if (op === 0xEB) return near("jmp", signed(u8()));
+    if (op >= 0xEC && op < 0xF0) { const r = wide ? "ax" : "al"; return op & 2 ? done("out", `dx,${r}`) : done("in", `${r},dx`); }
+    if (op === 0xF6 || op === 0xF7) {
+      [reg, rm] = modrm(wide, size);
+      if (reg === 1) return null;
+      if (!reg) { imm(); return done("test", `${rm},${num(n.imm)}`); }
+      return done(["", "", "not", "neg", "mul", "imul", "div", "idiv"][reg], rm);
+    }
+    if (op === 0xFE || op === 0xFF) {
+      [reg, rm, isReg] = modrm(wide, size);
+      if (reg < 2) return done(["inc", "dec"][reg], rm);
+      if (op === 0xFE || reg === 7 || (reg === 3 || reg === 5) && isReg) return null;
+      return done(["", "", "call", "call", "jmp", "jmp", "push"][reg], rm.replace("word ", reg === 3 || reg === 5 ? "far " : "word "));
+    }
+    return null;
+  }
+
+  const GRAPHICS = ("Set Screen Mode|Get Screen Mode|Set Transfer Mode|Get Transfer Mode|Set Destination Buffer|Get Destination Buffer|Set Write Mask|Get Write M"
+    + "ask|BLT Copy|BLT Copy Word|Set Palette|Get Palette|BLT Polypoint|BLT Polyline|Get Buffer Info|Set Display Int Address|Get Display Int Addres"
+    + "s|Switch Active Buffer|Set Collision Pattern|Get Collision Pattern|Set Clip Rectangle|Get Clip Rectangle|Set Collision/Clip/Done Detect|Get "
+    + "Collision/Clip/Done Detect|GCP Wait|BLT Polygon|BLT Filled Ellipses|BLT Hollow Ellipses|Save GCP|Restore GCP|Fill Dest Buffer|Set Font Point"
+    + "er|Get Font Pointer|BLT String|Set Param Block Mode|Get Param Block Mode|Get GCP Status|Get Char Bitmap Address|Get BLT Memory Bounds").split("|"),
+    GENERAL = ("Write TTY String|Write TTY String w/ Attributes|Set Display Device|Set Screen Position|Get Screen Position|Set Cursor Shape|Set Display Sync"
+    + " Features|Set Display Interrupt|Enable Wake-up/Alarm|Get Wake-up/Alarm Status|Set Clock Status|Get Clock Status|Read Time|Set Time|Read Date"
+    + "|Set Date|Read Alarm|Set Alarm|Set Alarm Int||ROM/RAM Cart Status|RAM Cart Format|RAM Cart Get Entry|RAM Cart Put Entry|RAM Cart Read|RAM Ca"
+    + "rt Write|RAM Cart Delete Block|||||Joystick/Mouse I/O|Get Module ID Table|Set Power Off|Set LEDs|Print String|Set Sound Mode|Set Sound Regis"
+    + "ters|Sound Data|Stereo Module Check|RS-232 Send Character|RS-232 Get Character|RS-232 Send String|RS-232 Get Buffer Status|RS-232 Set Input "
+    + "Buffer|RS-232 Set Output Buffer|RS-232 Set Comm Control|RS-232 Get Comm Control|RS-232 Get Modem Status|RS-232 Set Comm Break|Set Auxiliary "
+    + "Output Port|Set Module Int|Set System Timer Rate|Get System Timer Rate|Enable/Disable Beeper|Get Beeper Enabled|Sound Beeper").split("|");
+  const INTS = {0x05: "Print Screen", 0x10: "PC video", 0x11: "PC equipment list", 0x12: "PC memory size", 0x13: "PC disk",
+    0x14: "PC serial", 0x15: "PC cassette", 0x16: "PC keyboard", 0x17: "PC printer", 0x18: "PC ROM BASIC",
+    0x19: "PC bootstrap", 0x1A: "PC time of day", 0x1B: "Ctrl-Break", 0x1C: "PC timer tick", 0x20: "DOS exit",
+    0x21: "DOS", 0x27: "DOS stay resident", 0x33: "mouse driver"};
+  const PORTS = [[0x8040, 0x8043, "I/O trap data"], [0x8044, 0x8047, "I/O trap enable"], [0x8048, 0x804B, "I/O trap interrupt clear"],
+    [0x804C, 0x804F, "I/O trap disable"], [0x8050, 0x8053, "floppy control"], [0x8054, 0x8057, "floppy DMA data"],
+    [0x8058, 0x805B, "floppy DMA count"], [0x805C, 0x805F, "floppy interrupt clear"], [0x8060, 0x8061, "floppy controller status"],
+    [0x8062, 0x8063, "floppy controller data"], [0x8080, 0x81FF, "expansion modules"], [0x8280, 0x8283, "System MCU"],
+    [0x82A0, 0x82A3, "sound chip"], [0x8300, 0x8301, "GCP go"], [0x8320, 0x8323, "VDP"],
+    [0x8340, 0x8341, "GCP interrupt clear"], [0xFF20, 0xFF3F, "80186 interrupt controller"], [0xFF50, 0xFF67, "80186 timers"],
+    [0xFFA0, 0xFFA9, "80186 chip selects"], [0xFFC0, 0xFFCB, "80186 DMA 0"], [0xFFD0, 0xFFDB, "80186 DMA 1"],
+    [0x20, 0x21, "PC interrupt controller"], [0x40, 0x43, "PC timer"], [0x60, 0x60, "PC keyboard data"],
+    [0x61, 0x61, "PC speaker/keyboard control"], [0x3D4, 0x3D5, "PC CGA CRTC"], [0x3D8, 0x3DA, "PC CGA"],
+    [0x3F2, 0x3F7, "PC floppy"], [0x3F8, 0x3FF, "PC COM1"], [0x201, 0x201, "PC joystick"]];
+  const portName = p => (PORTS.find(([low, high]) => p >= low && p <= high) || ["", "", ""])[2];
+  function intName(vector, ah) {
+    const table = {0xEF: ["Mindset graphics", GRAPHICS], 0xEE: ["Mindset", GENERAL]}[vector];
+    if (table) return `${table[0]} ${hex(ah, 2)}h` + (table[1][ah] ? ": " + table[1][ah] : "");
+    const name = INTS[vector] || "";
+    return name && vector !== 0x20 ? `${name}, AH=${hex(ah, 2)}h` : name;
+  }
+
+  // ---- steps
+  const STEP = 38, KNOWN = {0x417: "the shift keys", 0x41A: "the next key to read", 0x41C: "the place for the next key",
+    0x449: "the screen mode", 0x46C: "the clock count", 0x46E: "the clock count"};
+  function steps(bytes) {
+    const out = [], view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    for (let i = 0; i + STEP <= bytes.length; i += STEP) {
+      const s = {};
+      REGS.forEach((r, k) => { s[r] = view.getUint16(i + 2 * k, true); });
+      s.code = bytes.slice(i + 28, i + 36); s.halted = bytes[i + 36] === 1;
+      s.lin = s.cs * 16 + s.ip & 0xFFFFF; s.at = `${hex(s.cs, 4)}:${hex(s.ip, 4)}`;
+      out.push(s);
+    }
+    return out;
+  }
+  const insn = s => s.n === undefined ? s.n = decode(s.code, 0, s.ip) : s.n;
+  const value = (s, name) => R16.includes(name) || SEG.includes(name) ? s[name] : R8.includes(name) ? s[name[0] + "x"] >> (name[1] === "h" ? 8 : 0) & 255 : null;
+  function address(s, args) {               // the [segment, offset] that an operand names
+    const m = /\[(?:(\w\w):)?([^\]]+)\]/.exec(args);
+    if (!m) return null;
+    let off = 0, base = "ds";
+    for (const [, sign, part] of m[2].matchAll(/([+-]?)(\w+)/g)) {
+      if (R16.includes(part)) { off += s[part]; if (part === "bp") base = "ss"; }
+      else off += Number(part) * (sign === "-" ? -1 : 1);
+    }
+    return [s[m[1] || base], off & 0xFFFF];
+  }
+  const interrupt = s => { const n = insn(s), who = intName(n.imm, s.ax >> 8); return `INT ${hex(n.imm, 2)}h, AH=${hex(s.ax >> 8, 2)}h${who ? ` (${who})` : ""}`; };
+  const isInt = s => insn(s) && insn(s).name === "int";
+  function wantsKey(s) {
+    const n = insn(s).imm, ah = s.ax >> 8;
+    return n === 0x16 && (ah === 0 || ah === 0x10) || n === 0x21 && ([1, 7, 8, 0x0A, 0x0C].includes(ah) || ah === 0x3F && s.bx === 0);
+  }
+  const looksForKey = s => { const n = insn(s).imm, ah = s.ax >> 8; return n === 0x16 && (ah === 1 || ah === 0x11) || n === 0x21 && (ah === 6 || ah === 0x0B); };
+
+  // Which program runs? MS-DOS keeps a chain of memory blocks. -> {dos, low}: its first address, or 0 at the prompt
+  function program(mem) {
+    const word = a => mem[a] | mem[a + 1] << 8, top = mem.length >> 4;
+    for (let first = 0x60; first < Math.min(top, 0x2000); first++) {
+      if (mem[first * 16] !== 0x4D) continue;
+      const own = [];
+      let seg = first, count = 0;
+      for (; seg < top; count++) {
+        const kind = mem[seg * 16];
+        if (kind !== 0x4D && kind !== 0x5A) break;
+        if (word(seg * 16 + 1) === seg + 1 && word(seg * 16 + 16) === 0x20CD) own.push((seg + 1) * 16);
+        if (kind === 0x5A) { count = own.length ? count + 100 : 0; break; }
+        seg += word(seg * 16 + 3) + 1;
+      }
+      if (count >= 100) return {dos: true, low: own.length > 1 ? own[own.length - 1] : 0};
+    }
+    return {dos: false, low: 0x500};
+  }
+
+  function listing(list, counts) {
+    return list.map(s => {
+      const n = insn(s);
+      let note = "";
+      if (n && n.name === "int") note = s.sp || s.ax ? "  ; " + interrupt(s) : "";
+      else if (n && (n.name === "in" || n.name === "out") && (n.imm !== null || s.sp)) {
+        const port = n.imm === null ? s.dx : n.imm, what = portName(port);
+        note = `  ; port ${hex(port, 4)}h${what ? ", " + what : ""}`;
+      }
+      return (counts ? String(counts.get(s.lin)).padStart(7) + "x" : "") + `  ${s.at}  ${n ? n.text : "?"}${note}`;
+    });
+  }
+  function counter() {
+    const m = new Map();
+    m.add = k => m.set(k, (m.get(k) || 0) + 1);
+    m.shown = f => [...m].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => f(k)).join(", ");
+    return m;
+  }
+  function explain(loop, follow) {          // what a loop looks at
+    const out = [], ports = new Map(), calls = counter(), places = new Map(), tests = new Map();
+    for (const s of loop) {
+      const n = insn(s), next = follow.get(s);
+      if (!n) continue;
+      const name = n.name.split(" ").pop(), first = n.args.split(",")[0];
+      if (n.name === "in" && next) {
+        const port = n.imm === null ? s.dx : n.imm;
+        if (!ports.has(port)) ports.set(port, counter());
+        ports.get(port).add(n.args.startsWith("ax") ? next.ax : next.ax & 255);
+      } else if (n.name === "int") calls.add(interrupt(s));
+      else if ((n.name === "cmp" || n.name === "test") && value(s, first) !== null) {
+        const key = `At ${s.at}, ${n.text} finds |${first}`;
+        if (!tests.has(key)) tests.set(key, counter());
+        tests.get(key).add(value(s, first));
+      } else if (["cmp", "test", "mov", "or", "and"].includes(name) && n.args.includes("[") && (n.name === "cmp" || n.name === "test" || n.args.split(",").pop().includes("["))) {
+        const a = address(s, n.args);
+        places.set(a[0] * 16 + a[1], `${hex(a[0], 4)}:${hex(a[1], 4)}`);
+      }
+    }
+    for (const [port, values] of ports) { const what = portName(port); out.push(`It reads port ${hex(port, 4)}h${what ? ` (${what})` : ""} and gets ${values.shown(v => hex(v, 2) + "h")}.`); }
+    for (const [call] of [...calls].slice(0, 4)) out.push(`It calls ${call}.`);
+    for (const [lin, at] of [...places].slice(0, 4)) out.push(`It looks at memory ${at}${KNOWN[lin] ? ", " + KNOWN[lin] : ""}.`);
+    for (const [key, values] of [...tests].slice(0, 4)) { const [text, reg] = key.split("|"); out.push(`${text}${values.shown(v => hex(v) + "h")} in ${reg}${values.size === 1 ? " every time" : ""}.`); }
+    if (loop.length && !loop.some(s => s.flags & 0x200)) out.push("Interrupts are switched off, so no key, clock tick or picture can end the wait.");
+    if (!ports.size && !places.size && !calls.size && !tests.size) out.push("It looks at nothing from outside, so it can never end by itself.");
+    return out;
+  }
+
+  // The answer: {stuck, title, lines}. all: every step of the last pictures; way: the places before them that belong to the
+  // program, oldest first; stray: [last step in code, first one outside] or []; who: from program()
+  function report(all, way, stray, who) {
+    const answer = (stuck, title, ...lines) => ({stuck, title, lines});
+    const before = n => listing(way.slice(-n));
+    if (!all.length) return answer(false, "The Mindset is not running.");
+    const last = all[all.length - 1];
+    if (all.every(s => s.halted) && !(last.flags & 0x200)) return answer(true, "The processor has stopped.",
+      `A HLT before ${last.at} stopped it while interrupts are switched off, so nothing can wake it.`, "", "The last steps before that:", "", ...before(8));
+    const lastInt = [...way].reverse().find(isInt);
+    if (stray.length) {
+      const [from, to] = stray, out = [`The processor has left the program and runs through memory that is no code. It went astray at ${to.at}, after this step:`, "", ...listing([from])];
+      if (isInt(from)) {
+        const n = insn(from).imm;
+        out.push("", `So ${interrupt(from)} is the last thing it asked for. Nothing useful is installed there.`);
+        if ([0x29, 0x2A, 0x2F].includes(n)) out.push("examples/guard.asm gives such calls an answer. Start it first.");
+        if (n === 0x33) out.push("That is the mouse. Start the driver examples/mouse.asm first, or examples/guard.asm, which answers that there is none.");
+      }
+      return answer(true, "It hangs: it got lost.", ...out, "", "The program's last steps:", "", ...before(8));
+    }
+    const bad = all.filter(s => !s.halted && !insn(s)), zeros = all.filter(s => !s.code[0] && !s.code[1]).length;
+    if (bad.length * 20 > all.length) {
+      const s = bad[0], b = Array.from(s.code, x => hex(x, 2)), out = [`At ${s.at} it finds ${b.slice(0, 4).join(" ")}. That is no instruction of the Mindset's 80186, so it stands still there.`];
+      if (s.code[0] === 0x0F || [0x64, 0x65, 0x66, 0x67].includes(s.code[0])) out.push("It is one of a 286, 386 or later. " + (s.code[0] === 0x0F && s.code[1] >> 4 === 8
+        ? "If this is your own program: the assembler made a long conditional jump. Turn the condition around and use JMP." : "This program needs a newer computer."));
+      return answer(true, "It hangs: the processor does not know this instruction.", ...out, "", "The last steps before that:", "", ...before(8));
+    }
+    if (zeros * 2 > all.length) return answer(true, "It hangs: it runs through empty memory.", "There are only zeros where the processor is. It jumped to a wrong address, or the program is not completely loaded.",
+      "", "The last steps before that:", "", ...before(8));
+    if (who.dos && !who.low) return answer(false, "No program is running. MS-DOS waits for a command.", "If a program was running, it has ended by itself.");
+    const own = all.filter(s => !s.halted && s.lin >= who.low && s.lin < 0xF0000), counts = counter(), one = new Map();
+    own.forEach(s => { counts.add(s.lin); if (!one.has(s.lin)) one.set(s.lin, s); });
+    const most = Math.max(0, ...counts.values()), often = new Set([...counts].filter(([, n]) => n * 20 >= most).map(([lin]) => lin));
+    if (most < 3) {
+      if (lastInt && wantsKey(lastInt)) return answer(false, "It does not hang: it waits for a key.", `The program asked for one with ${interrupt(lastInt)}, at ${lastInt.at}.`);
+      return answer(true, "It is inside MS-DOS or the BIOS and does not come back.", ...lastInt ? [`The program's last call was ${interrupt(lastInt)}, at ${lastInt.at}.`] : [],
+        "If it is reading a disk, wait a little and ask again.", "", "The program's last steps:", "", ...before(8));
+    }
+    if (often.size > 60) return answer(false, "It does not hang: it is busy.", `In the last moment it went through ${counts.size} different instructions.`,
+      "If the program seems to do nothing, it may be calculating, or waiting in a large loop. Ask again in a few seconds.");
+    const loop = own.filter(s => often.has(s.lin)), follow = new Map(), shown = [...often].sort((a, b) => a - b).map(lin => one.get(lin));
+    all.forEach((s, i) => { if (i + 1 < all.length) follow.set(s, all[i + 1]); });
+    const about = explain(loop, follow), list = ["The loop, and how often each step ran in the last moment:", "", ...listing(shown, counts)];
+    if (loop.some(s => isInt(s) && (looksForKey(s) || wantsKey(s)))) return answer(false, "Perhaps it does not hang: it asks again and again whether a key was pressed.", ...about, "", ...list);
+    return answer(true, "It hangs: it goes round and round in a small loop.", ...about, "", ...list, "", "The program's last steps before the loop:", "", ...before(8));
+  }
+  return {decode, intName, portName, steps, program, report, listing, REGS};
+})();
+</script>
 
 <script>
 "use strict";
@@ -280,7 +587,7 @@ function powerOn() {
   if (recording) X.record(W, true);
   frames = next = 0;
   $("welcome").hidden = true;
-  for (const id of ["pause", "reset", "grab", "full", "shot", "record"]) $(id).disabled = false;
+  for (const id of ["pause", "reset", "grab", "full", "shot", "record", "why"]) $(id).disabled = false;
   $("forget").hidden = !store.get("rom");
   pause(false);
   if (!running) { running = true; requestAnimationFrame(loop); }
@@ -368,6 +675,21 @@ $("record").onclick = () => {
   $("record").setAttribute("aria-pressed", recording);
   say(recording ? "Recording the notes that the sound chip plays" : n ? `Saved ${n} note${n === 1 ? "" : "s"} as mindset.mid` : "The sound chip played no notes, so there is nothing to save");
 };
+function why() {                            // what the processor does now, and how it got there
+  const H = MindsetHang, get = at => bytes(at, X.out_len(W)).slice();
+  const mem = get(X.read_memory(W)), who = H.program(mem), all = H.steps(get(X.watch_steps(W, 8)));
+  frames += 8;
+  const stray = H.steps(get(X.watch_stray(W))), way = H.steps(get(X.watch_way(W, who.low, who.dos ? mem.length : 0xF0000, 200)));
+  const {title, lines} = H.report(all, way, stray, who);
+  $("answer-title").textContent = title;
+  $("answer-text").textContent = lines.join("\n");
+  $("answer").hidden = false;
+  $("answer-title").focus();
+}
+$("why").onclick = $("again").onclick = why;
+$("close-answer").onclick = () => { $("answer").hidden = true; toScreen(); };
+$("copy-answer").onclick = () => navigator.clipboard.writeText($("answer-title").textContent + "\n\n" + $("answer-text").textContent)
+  .then(() => say("Copied"), () => say("This browser does not allow it. Select the text and copy it", true));
 $("ram").onchange = $("stereo").onchange = () => { if (rom) say("Press Restart to use the new setting"); };
 $("ports").onchange = () => { if (X) X.mouse_on_a(W, !!$("ports").value); };
 
@@ -569,6 +891,7 @@ addEventListener("pagehide", () => { if (rom && X && !$("forget").hidden) keepSe
     const code = Uint8Array.from(atob($("wasm").textContent.trim()), c => c.charCodeAt(0));
     X = (await WebAssembly.instantiate(code, {})).instance.exports;
     W = X.create();
+    X.watch(W, true);
     refreshSlots();
     const kept = store.get("rom");
     if (kept && P.isBoot(kept)) {           // sound may only start after a click

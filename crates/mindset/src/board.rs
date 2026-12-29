@@ -396,6 +396,26 @@ impl Board {
         0xFFFF
     }
 
+    /// A byte as the processor would read it, without any effect.
+    pub fn peek(&self, a: u32) -> u8 {
+        (self.mem_rd(a) >> ((a & 1) * 8)) as u8
+    }
+
+    /// Can a program be at this address? Not in the interrupt table, the
+    /// screen memory, or where nothing answers.
+    pub fn has_code(&self, a: u32) -> bool {
+        match a >> 16 {
+            _ if a < 0x500 => false,
+            _ if a < self.ram_top => true,
+            0xF => self.bios_64k || a >= 0xF8000,
+            0x8 => self.carts[0].read(a, false).is_some(),
+            0x9 => self.carts[0].read(a, true).is_some(),
+            0xC => self.carts[1].read(a, false).is_some(),
+            0xD => self.carts[1].read(a, true).is_some(),
+            _ => false,
+        }
+    }
+
     /// TU of `[t0, t1)` inside the display read processor's fetch
     /// windows: the 640 active dots of each displayed row (from the current
     /// window position; 0 when the display shows black). In a window the

@@ -1,5 +1,6 @@
 //! Top-level machine: the 80186 plus the board, run on a shared timebase.
 
+use crate::watch::Watch;
 use i186::I186;
 
 use crate::board::Board;
@@ -46,6 +47,8 @@ pub struct Machine {
     pub trace: bool,
     /// Writes down the notes that play, if there is one.
     pub recorder: Option<Box<Recorder>>,
+    /// Remembers where the processor was, if there is one.
+    pub watch: Option<Box<Watch>>,
 }
 
 impl Machine {
@@ -73,6 +76,7 @@ impl Machine {
             drq_state: [false; 2],
             trace: false,
             recorder: None,
+            watch: None,
         };
         m.reset();
         m
@@ -80,6 +84,9 @@ impl Machine {
 
     /// Hardware reset (RAM and battery-backed state are kept).
     pub fn reset(&mut self) {
+        if self.watch.is_some() {
+            self.watch = Some(Box::default());
+        }
         self.cpu.reset();
         self.board.reset();
         self.int_state = [false; 4];
@@ -104,6 +111,9 @@ impl Machine {
     pub fn step(&mut self) -> u32 {
         if self.trace {
             eprintln!("{:05X} {}", self.cpu.cpu.pc(), self.cpu.cpu.state());
+        }
+        if let Some(w) = &mut self.watch {
+            w.see(&self.cpu.cpu, &self.board);
         }
         let c = self.cpu.step(&mut self.board);
         self.board.now += c as u64 * TU_CPU;

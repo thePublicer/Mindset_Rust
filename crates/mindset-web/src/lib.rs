@@ -9,6 +9,7 @@
 use mindset::fdc::Disk;
 use mindset::keyboard::{Key, Typer};
 use mindset::vdp::{H_VIS, V_VIS};
+use mindset::watch::Step;
 use mindset::{Config, Machine, RomSet, Rtc};
 
 pub struct Web {
@@ -21,6 +22,8 @@ pub struct Web {
     input: Vec<u8>,
     /// Bytes the page picks up.
     output: Vec<u8>,
+    /// What the processor did during the last [`watch_steps`].
+    steps: Vec<Step>,
 }
 
 impl Web {
@@ -32,6 +35,7 @@ impl Web {
             sound: Vec::new(),
             input: Vec::new(),
             output: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -96,6 +100,7 @@ pub extern "C" fn power_on(w: &mut Web, rate: u32, stereo: bool, ram_kb: u32) ->
         ..Config::default()
     };
     let mut new = Machine::new(&roms, &cfg);
+    new.watch = w.m.watch.is_some().then(Box::default);
     let old = &mut w.m.board;
     new.board.fdc.drives = std::mem::take(&mut old.fdc.drives);
     std::mem::swap(&mut new.board.carts, &mut old.carts);
@@ -303,6 +308,68 @@ pub extern "C" fn record_len(w: &Web) -> usize {
 pub extern "C" fn read_midi(w: &mut Web) -> *const u8 {
     let now = w.m.now();
     w.output = w.m.recorder.as_ref().map_or(Vec::new(), |r| r.midi(now));
+    w.output.as_ptr()
+}
+
+/// Remember where the processor goes, for [`watch_way`], or stop and forget it.
+#[no_mangle]
+pub extern "C" fn watch(w: &mut Web, on: bool) {
+    w.m.watch = on.then(Box::default);
+    w.steps.clear();
+}
+
+fn put_steps(w: &mut Web, steps: &[Step]) -> *const u8 {
+    w.output.clear();
+    for s in steps {
+        s.write(&mut w.output);
+    }
+    w.output.as_ptr()
+}
+
+/// Run some pictures and write down every step, 38 bytes each: AX CX DX BX SP
+/// BP SI DI ES CS SS DS IP flags, 8 bytes of code, 1 if halted, 0.
+#[no_mangle]
+pub extern "C" fn watch_steps(w: &mut Web, frames: u32) -> *const u8 {
+    if let Some(x) = &mut w.m.watch {
+        x.steps = Some(Vec::new());
+    }
+    for _ in 0..frames {
+        run_frame(w);
+    }
+    let steps = w.m.watch.as_mut().and_then(|x| x.steps.take());
+    w.steps = steps.unwrap_or_default();
+    let steps = std::mem::take(&mut w.steps);
+    put_steps(w, &steps);
+    w.steps = steps;
+    w.output.as_ptr()
+}
+
+/// The last `n` places from `low` up to `high` where the processor was before
+/// those of [`watch_steps`]. Only `INT` instructions have all registers.
+#[no_mangle]
+pub extern "C" fn watch_way(w: &mut Web, low: u32, high: u32, n: usize) -> *const u8 {
+    let way = w.m.watch.as_ref().map_or(Vec::new(), |x| {
+        x.way(&w.m.board, &w.steps, n, |at| at < low || at >= high)
+    });
+    put_steps(w, &way)
+}
+
+/// If the processor has left all code: the last step before, and the first
+/// after it. Otherwise nothing.
+#[no_mangle]
+pub extern "C" fn watch_stray(w: &mut Web) -> *const u8 {
+    let x = w.m.watch.as_ref();
+    match x.and_then(|x| x.stray(&w.m.board)) {
+        Some((from, to)) => put_steps(w, &[from, to]),
+        None => put_steps(w, &[]),
+    }
+}
+
+/// The main memory.
+#[no_mangle]
+pub extern "C" fn read_memory(w: &mut Web) -> *const u8 {
+    let b = &w.m.board;
+    w.output = b.ram[..b.ram_top as usize].to_vec();
     w.output.as_ptr()
 }
 

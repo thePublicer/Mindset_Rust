@@ -18,6 +18,7 @@ pub mod rs232;
 pub mod sasi;
 pub mod timing;
 pub mod vdp;
+pub mod watch;
 
 pub use board::{Board, Rtc};
 pub use machine::{Config, Machine, Model};
