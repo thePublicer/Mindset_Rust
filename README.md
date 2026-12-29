@@ -58,7 +58,8 @@ that also works offline. It needs Python 3 and `rustup target add wasm32-unknown
 copy is [online](https://thepublicer.github.io/mindset_computer_doc/tools/emulator.html).
 
 The page has two floppies (changes are kept when you save the disk as an `.img`), two cartridges,
-sound with the stereo module, mouse, gamepads and a joystick for touch screens. It asks for the
+sound with the stereo module, mouse, gamepads and a joystick for touch screens. It also runs
+`.COM` programs, from a cartridge that it makes itself. It asks for the
 system ROM and remembers it in the browser. The hard disk, RS-232, genlock and composite view are
 only in the program. `crates/mindset-web` is the part between the page and `crates/mindset`.
 

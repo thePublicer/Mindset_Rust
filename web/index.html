@@ -130,17 +130,52 @@ var MindsetPage = (function () {
     parts.slice(2).forEach((p, i) => out.set(p, 0x8000 + i * 0x800));
     return out;
   }
-  function kind(name, d) {                  // "rom", "disk", "cart" or an Error
+  function kind(name, d) {                  // "rom", "disk", "cart", "program" or an Error
     const ext = (/\.([^.]*)$/.exec(name) || ["", ""])[1].toLowerCase();
     if (isBoot(d) && !["img", "ima", "dsk", "imd"].includes(ext)) return "rom";
     if (["img", "ima", "dsk", "imd"].includes(ext)) return "disk";
-    if (["com", "exe"].includes(ext)) throw Error(`${name} is a program. Put it on a cartridge or a disk first, with the Cartridge Builder or the Disk Builder`);
+    if (ext === "exe" || ext === "com" && (d[0] === 77 && d[1] === 90 || d[0] === 90 && d[1] === 77)) throw Error(`${name} needs MS-DOS. Put it on a disk with the Disk Builder, and start it from there`);
+    if (ext === "com") return "program";
     if (ext === "zip") throw Error(`${name}: unpack the ZIP file first`);
     if (ext === "bin" || ext === "rom") {
       if (d.length > 0x20000) throw Error(`${name}: a cartridge holds 128 KB at most`);
       return "cart";
     }
-    throw Error(`${name}: not a disk image (.img, .imd, .dsk), a cartridge (.bin) or a boot.rom`);
+    throw Error(`${name}: not a disk image (.img, .imd, .dsk), a cartridge (.bin), a program (.com) or a boot.rom`);
+  }
+  // A .COM program as a cartridge, the same as from makecart.py in the documentation's tools: a
+  // loader for programs up to 25,856 bytes, one for bigger ones, then the program.
+  const LOADERS = ["4144150000000000fce8d9001e078f063c00892638008c163a000e1fbe8202bf0001b90000bafeff8cc03d00087403ba0067f3a5061fc7060000cd2031c0cd12c1e006a30200c7068000000dc7064600000031c08ec0fab89d002687068000a33e008cc82687068200a34000b839012687068400a342008cc82687068600a344008cd88ec08ed089d4fb6a005068000131c031db31c931d231f631ffcbfcfae8430031c08ec0be3e00bf8000b90400f3a5fa8e163a008b263800fb89e583c50431c08ec026a166008b5e088b4e068b56048b76028e46008d660c50ff760c8e1e3c00ca0200581e50cd123d8000b800087303b880008ed8c35053b40ebb0700cd105b58c31e5350e8dbff31c08606460008c0750acd1608c07504882646001f5b88fc5b1fc31e50e8bbff803e4600007504b401cd161f581fc3fbfc80fc007503e9740080fc017503e96f0080fc027503e9930080fc067503e96a0080fc077503e95e0080fc087503e9560080fc097503e9790080fc0b7503e9800080fc0c7503e9820080fc257503e9980080fc2c7503e9b30080fc307503e9ba0080fc357503e9960080fc4c7503e90c00b801005589e5804e06015dcfe9e3fee847ffe838ffcfe840ffcf80faff751ce858ff750b5589e5804e06405db000cf5589e5806606bf5de81fffcf88d0e80dffcf5689d6ac3c247405e801ffebf65ecfe827ffb0007402b0ffcf50e81cff7405e8f6feebf65888c43c0174083c0672073c087703e917ffcf065331db8ec388c3c1e302fa268917268c5f025b07cf31db8ec388c3c1e30226c41fcf53b40ccdee88cd88f988deb2005bcfb8020b31db31c9cf4e656564732074686520657870616e73696f6e20756e69742773206d656d6f72792e0d0a00",
+    "4144150000000000fce8f1001e078f063c00892638008c163a000e1fbe9a02bf0001b90000bafeff8cc03d0008741bba00670e1fbe7502ac08c07405e8d100ebf631c0cd16061fe97f00f3a5061fc7060000cd2031c0cd12c1e006a30200c7068000000dc7064600000031c08ec0fab8b5002687068000a33e008cc82687068200a34000b851012687068400a342008cc82687068600a344008cd88ec08ed089d4fb6a005068000131c031db31c931d231f631ffcbfcfae8430031c08ec0be3e00bf8000b90400f3a5fa8e163a008b263800fb89e583c50431c08ec026a166008b5e088b4e068b56048b76028e46008d660c50ff760c8e1e3c00ca0200581e50cd123d8000b800087303b880008ed8c35053b40ebb0700cd105b58c31e5350e8dbff31c08606460008c0750acd1608c07504882646001f5b88fc5b1fc31e50e8bbff803e4600007504b401cd161f581fc3fbfc80fc007503e9740080fc017503e96f0080fc027503e9930080fc067503e96a0080fc077503e95e0080fc087503e9560080fc097503e9790080fc0b7503e9800080fc0c7503e9820080fc257503e9980080fc2c7503e9b30080fc307503e9ba0080fc357503e9960080fc4c7503e90c00b801005589e5804e06015dcfe9e3fee847ffe838ffcfe840ffcf80faff751ce858ff750b5589e5804e06405db000cf5589e5806606bf5de81fffcf88d0e80dffcf5689d6ac3c247405e801ffebf65ecfe827ffb0007402b0ffcf50e81cff7405e8f6feebf65888c43c0174083c0672073c087703e917ffcf065331db8ec388c3c1e302fa268917268c5f025b07cf31db8ec388c3c1e30226c41fcf53b40ccdee88cd88f988deb2005bcfb8020b31db31c9cf4e656564732074686520657870616e73696f6e20756e69742773206d656d6f72792e0d0a00"];
+  const DOS_CALLS = [0x00, 0x01, 0x02, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x25, 0x2C, 0x30, 0x35, 0x4C];
+  function cartridge(d) {
+    const code = LOADERS[d.length > 0x6400 ? 1 : 0].match(/../g).map(h => parseInt(h, 16)), length = code.length + d.length;
+    if (!d.length) throw Error("The program is empty");
+    if (d.length > 0xFE00 || length > 0xFFFE) throw Error("The program is too big for a cartridge");
+    const out = new Uint8Array([0x4000, 0x8000, 0x10000].find(n => n >= length + 2)).fill(255);
+    const word = (at, n) => { out[at] = n; out[at + 1] = n >> 8; };
+    out.set(code); out.set(d, code.length);
+    word(35, d.length + 1 >> 1);            // words to copy
+    word(4, out.length / 4096);
+    let sum = 0;
+    for (let i = 0; i < out.length - 2; i += 2) sum += out[i] | out[i + 1] << 8;
+    word(out.length - 2, -sum);
+    return out;
+  }
+  // DOS functions that the program seems to use and the loader lacks: INT 21h, and AH before it.
+  function missingCalls(d) {
+    const found = new Set();
+    for (let i = 0; i + 1 < d.length; i++) {
+      if (d[i] !== 0xCD || d[i + 1] !== 0x21) continue;
+      for (let k = i - 2; k >= Math.max(0, i - 12); k--) {
+        const ah = d[k] === 0xB4 ? d[k + 1] : d[k] === 0xB8 && k <= i - 3 ? d[k + 2] : -1;
+        if (d[k] === 0xCD && d[k + 1] === 0x21) break;
+        if (ah < 0 || ah > 0x62) continue;
+        if (!DOS_CALLS.includes(ah)) found.add(ah);
+        break;
+      }
+    }
+    return Array.from(found).sort((a, b) => a - b).map(n => n.toString(16).toUpperCase().padStart(2, "0") + "h");
   }
   // KeyboardEvent.code -> row and column of the Mindset's keyboard (crates/mindset/src/keyboard.rs)
   const KEYS = {}, at = (row, col, names) => names.split(" ").forEach((n, i) => { if (n !== "-") KEYS[n] = [row, col + i]; });
@@ -191,7 +226,7 @@ var MindsetPage = (function () {
       return [sx, sy];
     };
   }
-  return {PARTS, KEYS, crc32, isBoot, joinRom, kind, keyboard, mouse};
+  return {PARTS, KEYS, crc32, isBoot, joinRom, kind, cartridge, missingCalls, keyboard, mouse};
 })();
 </script>
 
@@ -202,6 +237,7 @@ const FPS = 59.94, LEAD = .07;              // seconds of sound made ahead
 const media = [null, null, null, null];     // names in drive A, drive B, cartridge 1, cartridge 2
 let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
 let ctx = null, gain = null, next = 0, muted = false, picked = null, slots = [];
+const hints = ["", ""];                     // about a program in each cartridge slot
 let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
 const steps = P.mouse(), keys = P.keyboard((r, c, d) => X.key(W, r, c, d));
 const g = $("screen").getContext("2d", {alpha: false});
@@ -244,11 +280,11 @@ function powerOn() {
   $("forget").hidden = !store.get("rom");
   pause(false);
   if (!running) { running = true; requestAnimationFrame(loop); }
-  say(rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it");
+  say(hints.join("") || (rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it"));
 }
 function toScreen() {                       // give it the keyboard, and show it
   $("screen").focus({preventScroll: true});
-  $("box").scrollIntoView({block: "nearest"});
+  requestAnimationFrame(() => $("box").scrollIntoView({block: "nearest"}));     // not before the tab is in front
 }
 function useRom(d) {
   rom = d;
@@ -414,7 +450,7 @@ function save(blob, name) {
   };
   out.onclick = () => {
     if (i < 2 && X.disk_changed(W, i) && !confirm("The Mindset has written to this disk. Take it out without saving?")) return;
-    if (i < 2) X.eject_disk(W, i); else X.eject_cartridge(W, i - 2);
+    if (i < 2) X.eject_disk(W, i); else { X.eject_cartridge(W, i - 2); hints[i - 2] = ""; }
     media[i] = null;
     refreshSlots();
     if (i > 1 && rom) powerOn();
@@ -449,27 +485,47 @@ async function openFiles(files, where) {
     }
     let restart = false;
     for (const {name, data} of all) {
-      const kind = P.kind(name, data);
+      const kind = P.kind(name, data), calls = kind === "program" ? P.missingCalls(data) : [];
       if (kind === "rom") { useRom(data); continue; }
       const mine = kind === "disk" ? [0, 1] : [2, 3];
       let slot = where && where[0];
+      if (kind === "program") slot = slot ?? 2;               // the first one starts
       if (slot === undefined || slot === null) slot = mine.find(i => !media[i]) ?? mine[0];
       if (!mine.includes(slot)) throw Error(`${name} is a ${kind === "disk" ? "disk" : "cartridge"}, and does not fit there`);
       if (kind === "disk") {
         if (X.disk_changed(W, slot) && !confirm("The Mindset has written to the disk in this drive. Replace it without saving?")) continue;
         give(data); X.insert_disk(W, slot);
         restart = restart || frames < 600 || !media[slot] && !slot;
-      } else { give(data); X.insert_cartridge(W, slot - 2); restart = true; }
+      } else {
+        give(kind === "program" ? P.cartridge(data) : data);
+        X.insert_cartridge(W, slot - 2);
+        restart = true;
+        hints[slot - 2] = kind !== "program" ? "" : calls.length ? `${name} may need MS-DOS (INT 21h, function ${calls.join(", ")}). If it fails, put it on a disk with the Disk Builder. `
+          : `${name} starts after the logo. Restart shows it again. `;
+      }
       media[slot] = name;
     }
     refreshSlots();
-    if (!rom) return say(store.get("rom") ? "Now switch on" : "Now choose the ROM");
+    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${store.get("rom") ? "Now switch on" : "Now choose the ROM"}`);
     if (restart) powerOn();
     toScreen();
   } catch (e) { say(e.message, true); }
 }
 addEventListener("dragover", e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
 addEventListener("drop", e => { if (e.dataTransfer.files.length) { e.preventDefault(); openFiles([...e.dataTransfer.files], null); } });
+// "Try it" in another tool leaves a program in this browser's storage. Only the tab in front takes it.
+function takeTrial() {
+  if (!X || location.hash !== "#try" || document.visibilityState !== "visible") return false;
+  try {
+    const t = JSON.parse(localStorage.getItem("mindset-try"));
+    if (!t) return false;
+    localStorage.removeItem("mindset-try");
+    openFiles([new File([Uint8Array.from(atob(t.data), c => c.charCodeAt(0))], t.name)], [2]);
+    return true;
+  } catch (e) { return false; }
+}
+addEventListener("storage", takeTrial);
+document.addEventListener("visibilitychange", takeTrial);
 $("forget").onclick = () => {
   store.drop("rom"); store.drop("nvram");
   frames = 0;                               // do not save the settings again
@@ -493,6 +549,8 @@ addEventListener("pagehide", () => { if (rom && X && !$("forget").hidden) keepSe
       $("rom").onclick = () => useRom(kept);
       $("forget").hidden = false;
     }
+    if (!takeTrial() && location.hash === "#try" && performance.getEntriesByType("navigation")[0]?.type === "navigate" && document.visibilityState === "visible")
+      say("The program did not arrive. Save it in the other tool and open it here", true);
   } catch (e) { say("This browser cannot run the emulator: " + e.message, true); }
 })();
 </script>
