@@ -18,6 +18,8 @@ mod menu;
 mod menubar;
 #[cfg(feature = "window")]
 mod pointer;
+#[cfg(feature = "window")]
+mod screen;
 mod serial;
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 mod settings;

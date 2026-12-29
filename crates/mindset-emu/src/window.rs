@@ -679,10 +679,9 @@ pub fn run(
 
     // The machine runs on its own thread, paced by the sound card (or a
     // steady clock), and this thread only handles input and the picture.
-    // AppKit can stall the main thread for tens of ms (minifb's Metal view
-    // blocks for each drawable while the window is hidden or covered; the
-    // gamepad poll runs the main run loop), which on one thread slowed the
-    // machine and starved the sound.
+    // AppKit can stall the main thread for tens of ms (the gamepad poll runs
+    // the main run loop), which on one thread slowed the machine and starved
+    // the sound.
     let shared = Mutex::new(m);
     let frame_no = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
@@ -731,6 +730,7 @@ pub fn run(
         let mut last_shown = 0;
         let mut first = true;
         let mut bar = Bar::new();
+        let mut screen = crate::screen::Screen::default();
         // The menu bar's Pause.
         let mut pause = false;
         // Something for the bar's user to answer, once the machine is free.
@@ -1062,8 +1062,7 @@ pub fn run(
             } else {
                 &shown
             };
-            win.update_with_buffer(picture, H_VIS, V_VIS)
-                .map_err(|e| e.to_string())?;
+            screen.show(&mut win, picture, H_VIS, V_VIS)?;
             bar.sync(&mut win, &menu, pause);
             // minifb limits updates to one per 4 ms; a little more keeps
             // this thread from spinning between emulated frames.
