@@ -238,6 +238,7 @@ const media = [null, null, null, null];     // names in drive A, drive B, cartri
 let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
 let ctx = null, gain = null, next = 0, muted = false, picked = null, slots = [];
 const hints = ["", ""];                     // about a program in each cartridge slot
+let tried = null;                           // a disk of the Disk Builder: {slot, starts}
 let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
 const steps = P.mouse(), keys = P.keyboard((r, c, d) => X.key(W, r, c, d));
 const g = $("screen").getContext("2d", {alpha: false});
@@ -280,7 +281,7 @@ function powerOn() {
   $("forget").hidden = !store.get("rom");
   pause(false);
   if (!running) { running = true; requestAnimationFrame(loop); }
-  say(hints.join("") || (rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it"));
+  say(hints.join("") + diskHint() || (rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it"));
 }
 function toScreen() {                       // give it the keyboard, and show it
   $("screen").focus({preventScroll: true});
@@ -450,7 +451,7 @@ function save(blob, name) {
   };
   out.onclick = () => {
     if (i < 2 && X.disk_changed(W, i) && !confirm("The Mindset has written to this disk. Take it out without saving?")) return;
-    if (i < 2) X.eject_disk(W, i); else { X.eject_cartridge(W, i - 2); hints[i - 2] = ""; }
+    if (i < 2) { X.eject_disk(W, i); if (tried && tried.slot === i) tried = null; } else { X.eject_cartridge(W, i - 2); hints[i - 2] = ""; }
     media[i] = null;
     refreshSlots();
     if (i > 1 && rom) powerOn();
@@ -471,7 +472,13 @@ function refreshSlots() {
 function pick(where) { picked = where; $("file").value = ""; $("file").click(); }
 $("rom").onclick = $("other").onclick = () => pick("rom");
 $("file").onchange = e => openFiles([...e.target.files], picked);
-async function openFiles(files, where) {
+function diskHint() {
+  if (!tried) return "";
+  const name = media[tried.slot], cart = media[2] || media[3] ? "A cartridge may start first: take it out. " : "";
+  if (tried.starts) return `${name} is in drive A and starts by itself. ${cart}`;
+  return `${name} is in drive B. ${media[0] ? "When MS-DOS waits for a command, type B: and press Return" : "It needs MS-DOS: open your own MS-DOS disk in drive A"}. ${cart}`;
+}
+async function openFiles(files, where, trial) {      // trial = "start" or "files": a disk of the Disk Builder
   try {
     const all = [];
     for (const f of files) {
@@ -495,7 +502,12 @@ async function openFiles(files, where) {
       if (kind === "disk") {
         if (X.disk_changed(W, slot) && !confirm("The Mindset has written to the disk in this drive. Replace it without saving?")) continue;
         give(data); X.insert_disk(W, slot);
-        restart = restart || frames < 600 || !media[slot] && !slot;
+        restart = restart || frames < 600 || !media[slot] && !slot || trial === "start";
+        if (trial) tried = {slot, starts: trial === "start"};
+        else if (tried && tried.slot === slot) tried = null;
+        if (trial && hints[0]) {                              // a program of "Try it" would start instead of the disk
+          X.eject_cartridge(W, 0); media[2] = null; hints[0] = ""; restart = true;
+        }
       } else {
         give(kind === "program" ? P.cartridge(data) : data);
         X.insert_cartridge(W, slot - 2);
@@ -506,8 +518,8 @@ async function openFiles(files, where) {
       media[slot] = name;
     }
     refreshSlots();
-    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${store.get("rom") ? "Now switch on" : "Now choose the ROM"}`);
-    if (restart) powerOn();
+    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${store.get("rom") ? "Now switch on" : "Now choose the ROM"}. ${diskHint()}`);
+    if (restart) powerOn(); else if (tried) say(diskHint());
     toScreen();
   } catch (e) { say(e.message, true); }
 }
@@ -520,7 +532,7 @@ function takeTrial() {
     const t = JSON.parse(localStorage.getItem("mindset-try"));
     if (!t) return false;
     localStorage.removeItem("mindset-try");
-    openFiles([new File([Uint8Array.from(atob(t.data), c => c.charCodeAt(0))], t.name)], [2]);
+    openFiles([new File([Uint8Array.from(atob(t.data), c => c.charCodeAt(0))], t.name)], [t.disk ? t.disk === "start" ? 0 : 1 : 2], t.disk);
     return true;
   } catch (e) { return false; }
 }
