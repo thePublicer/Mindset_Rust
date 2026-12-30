@@ -586,6 +586,21 @@ Whether a real mouse does depends on its counters, which are modelled after MAME
 The window therefore holds a lone -1 for up to four frames and sends it with the next one
 (`Pairs` in `window.rs`). `--mouse` sends exactly what it is told.
 
+### Keys get lost while the mouse moves
+
+The keyboard firmware reads the ports every 20 ms and queues 5 bytes if a mouse has moved. It sends a
+byte every 4 ms, so a mouse that never rests takes the whole line, and every key makes the queue
+longer. The queue has 20 places. The mouse code (262h-26Dh) does not check whether it is full, and a
+full queue looks empty, so all 20 bytes are gone: after about 8 keys, if the mouse moved in every
+single scan. The BIOS then waits for the rest of a packet, takes it from the next one, and reads
+that one's last byte as a key (a movement of 3 down types `2`). Both BIOS versions do this. It
+follows from the firmware's own counts and not from its clock, so a real Mindset should do it too,
+but nobody has checked.
+
+The window and the web page therefore hold movement back while more than 5 bytes wait
+(`Board::mouse_motion`), and send it a moment later. `--mouse` sends exactly what it is told.
+`crates/mindset/tests/keyboard.rs` checks both.
+
 ## IMD disks take writes
 
 IMD images used to be mounted write-protected, because the emulator does not write IMD files

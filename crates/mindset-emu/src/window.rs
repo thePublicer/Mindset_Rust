@@ -208,7 +208,7 @@ impl HostMouse {
             cx.clamp(-127.0, 127.0) as i32,
             cy.clamp(-127.0, 127.0) as i32,
         );
-        m.board.keys.mouse_move(dx, dy);
+        m.board.mouse_motion(dx, dy);
     }
 
     fn release(&mut self, win: &mut Window, m: &mut Machine) {

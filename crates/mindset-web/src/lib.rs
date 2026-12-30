@@ -229,8 +229,8 @@ pub extern "C" fn joystick(w: &mut Web, bits: u8) {
 
 #[no_mangle]
 pub extern "C" fn mouse(w: &mut Web, dx: i32, dy: i32, left: bool, right: bool) {
+    w.m.board.mouse_motion(dx, dy);
     let k = &mut w.m.board.keys;
-    k.mouse_move(dx, dy);
     k.mouse_left = left;
     k.mouse_right = right;
 }

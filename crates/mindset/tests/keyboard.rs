@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use mindset::keyboard::{keys, Key};
+use mindset::keyboard::{keys, Key, Typer};
 use mindset::timing::TU_PER_SEC;
 use mindset::{Config, Machine, RomSet};
 
@@ -181,4 +181,41 @@ fn firmware_ignores_ghosting_key() {
     m.board.keys.ghosting = false;
     let ev = events(&mut m, &hold(W));
     assert_eq!(ev.len(), 6, "A, S, W held, diodes: {ev:?}");
+}
+
+/// Type 40 keys while the mouse moves in every frame. Counts how often the
+/// firmware filled its queue, which empties it.
+fn overruns(m: &mut Machine, wait_for_room: bool) -> u32 {
+    let mut typer = Typer::default();
+    typer.push(&"the quick brown fox ".repeat(2));
+    let (mut lost, mut old) = (0, 0);
+    for _ in 0..40 * 9 {
+        typer.frame(&mut m.board.keys);
+        if wait_for_room {
+            m.board.mouse_motion(6, 3);
+        } else {
+            m.board.keys.mouse_move(6, 3);
+        }
+        let end = m.now() + TU_PER_SEC / 60;
+        while m.now() < end {
+            m.step();
+            if let Some(n) = m.board.keyboard_backlog() {
+                // It sends one byte at a time, so only a full queue drops from here to 0.
+                lost += (n == 0 && old > 5) as u32;
+                old = n;
+            }
+        }
+    }
+    lost
+}
+
+#[test]
+fn moving_mouse_does_not_lose_keys() {
+    let Some(mut m) = booted() else { return };
+    assert!(
+        overruns(&mut m, false) > 0,
+        "the firmware itself loses keys"
+    );
+    let Some(mut m) = booted() else { return };
+    assert_eq!(overruns(&mut m, true), 0);
 }

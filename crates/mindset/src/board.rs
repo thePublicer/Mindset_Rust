@@ -83,6 +83,8 @@ pub struct Board {
     stereo_t: u64,
     kbd_t: u64,
     pub keys: KeyMatrix,
+    /// Mouse movement that waits for room in the keyboard's queue.
+    held_motion: (i32, i32),
 
     /// Battery-backed System MCU RAM[0x20..0x40].
     pub sys_nvram: Option<[u8; 32]>,
@@ -159,6 +161,7 @@ impl Board {
             stereo_t: 0,
             kbd_t: 0,
             keys: KeyMatrix::default(),
+            held_motion: (0, 0),
             sys_nvram: None,
             rtc: None,
             nv_restored: false,
@@ -258,6 +261,31 @@ impl Board {
             }
             self.next_line += TU_LINE;
         }
+    }
+
+    /// Bytes that the keyboard MCU still has to send. Its firmware (kbd_v3.0)
+    /// keeps them in a ring at RAM 20h-33h, R6 = next to send, R7 = next free.
+    /// `None` while it uses R7 for something else.
+    pub fn keyboard_backlog(&self) -> Option<u8> {
+        let (first, next) = (self.kbd.ram[6], self.kbd.ram[7]);
+        let ring = 0x20..=0x33;
+        (ring.contains(&first) && ring.contains(&next)).then(|| (next + 20 - first) % 20)
+    }
+
+    /// Movement of the host's mouse, once per frame, also without any. Unlike
+    /// [`KeyMatrix::mouse_move`] it waits while keys are queued behind an older
+    /// movement: one of 5 bytes every 20 ms already fills the serial line, so
+    /// with a mouse that never rests every key makes the queue longer, and the
+    /// firmware forgets all 20 bytes when it is full (see ACCURACY.md).
+    pub fn mouse_motion(&mut self, dx: i32, dy: i32) {
+        let (x, y) = (self.held_motion.0 + dx, self.held_motion.1 + dy);
+        if self.keyboard_backlog().is_some_and(|n| n > 5) {
+            self.held_motion = (x, y);
+            return;
+        }
+        let (now_x, now_y) = (x.clamp(-127, 127), y.clamp(-127, 127));
+        self.held_motion = (x - now_x, y - now_y);
+        self.keys.mouse_move(now_x, now_y);
     }
 
     /// Run the MCUs in lock-step (always advancing the one furthest
