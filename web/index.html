@@ -547,6 +547,7 @@ let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
 let ctx = null, gain = null, next = 0, muted = false, recording = false, picked = null, slots = [];
 const hints = ["", ""];                     // about a program in each cartridge slot
 let tried = null;                           // a disk of the Disk Builder: {slot, starts}
+let borrowed = false;                       // a changed BIOS of "Try it": neither it nor its settings are kept
 let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
 const steps = P.mouse(), keys = P.keyboard((r, c, d) => X.key(W, r, c, d));
 const g = $("screen").getContext("2d", {alpha: false});
@@ -566,7 +567,7 @@ function clock() {
   X.set_clock(W, d.getFullYear() % 100, d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds());
 }
 function keepSettings() {
-  if (frames > 600) store.set("nvram", bytes(X.get_nvram(W), 32).slice());     // the BIOS has read them by then
+  if (frames > 600 && !borrowed) store.set("nvram", bytes(X.get_nvram(W), 32).slice());     // the BIOS has read them by then
 }
 function powerOn() {
   keepSettings();
@@ -598,10 +599,26 @@ function toScreen() {                       // give it the keyboard, and show it
   requestAnimationFrame(() => $("box").scrollIntoView({block: "nearest"}));     // not before the tab is in front
 }
 function useRom(d) {
+  if (borrowed) { borrowed = false; frames = 0; }
   rom = d;
   if (!store.set("rom", d)) store.drop("rom");
   powerOn();
   toScreen();
+}
+function borrowRom(d) {                     // until the page is loaded again
+  const start = () => {
+    keepSettings();
+    borrowed = true;
+    rom = d;
+    powerOn();
+    toScreen();
+    say(`This is the changed BIOS. ${media.some(Boolean) ? "Take out disks and cartridges to see its logo. " : ""}${store.get("rom") ? "Your own ROM comes back when you reload this page" : "This page does not keep it"}`);
+  };
+  if (rom) return start();
+  $("welcome").querySelector("p").textContent = "The changed BIOS is ready.";
+  $("welcome").querySelector("small").hidden = true;       // nothing is remembered now
+  $("rom").textContent = "Switch on";       // sound may only start after a click
+  $("rom").onclick = start;
 }
 const seconds = () => ctx.state === "running" ? ctx.currentTime : performance.now() / 1000;
 let source = "";
@@ -856,21 +873,23 @@ async function openFiles(files, where, trial) {      // trial = "start" or "file
       media[slot] = name;
     }
     refreshSlots();
-    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${store.get("rom") ? "Now switch on" : "Now choose the ROM"}. ${diskHint()}`);
+    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${$("rom").textContent === "Switch on" ? "Now switch on" : "Now choose the ROM"}. ${diskHint()}`);
     if (restart) powerOn(); else if (tried) say(diskHint());
     toScreen();
   } catch (e) { say(e.message, true); }
 }
 addEventListener("dragover", e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
 addEventListener("drop", e => { if (e.dataTransfer.files.length) { e.preventDefault(); openFiles([...e.dataTransfer.files], null); } });
-// "Try it" in another tool leaves a program in this browser's storage. Only the tab in front takes it.
+// "Try it" in another tool leaves a program, a disk or a changed BIOS in this browser's storage. Only the tab in front takes it.
 function takeTrial() {
   if (!X || location.hash !== "#try" || document.visibilityState !== "visible") return false;
   try {
     const t = JSON.parse(localStorage.getItem("mindset-try"));
     if (!t) return false;
     localStorage.removeItem("mindset-try");
-    openFiles([new File([Uint8Array.from(atob(t.data), c => c.charCodeAt(0))], t.name)], [t.disk ? t.disk === "start" ? 0 : 1 : 2], t.disk);
+    const data = Uint8Array.from(atob(t.data), c => c.charCodeAt(0));
+    if (t.rom && P.isBoot(data)) borrowRom(data);
+    else openFiles([new File([data], t.name)], [t.disk ? t.disk === "start" ? 0 : 1 : 2], t.disk);
     return true;
   } catch (e) { return false; }
 }
