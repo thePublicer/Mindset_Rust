@@ -772,6 +772,30 @@ shows the field is unknown. Frames stay 525 raster lines (262.5 scan lines) whet
 or not. Effect: the DOS boot is unchanged (DOS never interlaces); mode 6 and the Titler run a few
 instructions apart because odd-field interrupts and fetch windows move.
 
+## Mindset II display bank port (8200h)
+
+The Mindset II has 128 KB of video memory, and the display reads one 32 KB bank of it. VDP register
+5 bit 11 picks the 32 KB half (as in the FPGA core); I/O port 8200h, which neither the FPGA core nor
+version 0.1.6 decodes, picks the 64 KB:
+
+| 8200h bit 0 | reg 5 bit 11 | Display reads |
+|---|---|---|
+| 1 (normal) | 1 | B8000h-BFFFFh |
+| 1 | 0 | B0000h-B7FFFh |
+| 0 | 1 | A8000h-AFFFFh |
+| 0 | 0 | A0000h-A7FFFh |
+
+This was derived from the code of BIOS 2.10 and from PC Paintbrush II 3.11, not checked on a real
+Mindset II. INT EEh AH=42h (F000:2770) writes AL to the port, at once for AL = 0 or 1; with bit 4 or
+5 of AL set, the display interrupt (F000:5913) writes it at the next frame. Paintbrush gets 640x400
+in 4 colours from a 200-line mode this way: interlaced sync, with AX=4210h or 4211h every frame, so
+that the even lines come from B8000h and the odd ones from A8000h.
+
+Assumptions: only bit 0 of the low byte counts, the port is 1 after a reset (the BIOS does not have to
+set it for its own screen), reading it gives 0, and the VDP's interrupt data (register 1, the pixels
+at the interrupt position) comes from the displayed bank, so it follows the port too. Only the exact
+address 8200h is decoded. A machine with 32 KB of video memory ignores the port.
+
 ## Fixed phase and the composite output
 
 The guide says fixed-phase synchronization (INT EEh AH=06h AL bit 3, VDP register 5 bit 8)

@@ -584,6 +584,8 @@ impl Board {
                 let id = self.module_id_mode();
                 self.sasi.write((port >> 4) as u8, b, id);
             }
+            // Mindset II: the 64 KB the display reads (INT EEh AH=42h).
+            0x8200 if lo => self.vdp.vram_64k_hi = b & 1 != 0,
             0x8280..=0x8283 if lo => self.sys.host_write(a0, b),
             0x82A0..=0x82A3 if lo => self.snd.host_write(a0, b),
             0x8300 | 0x8301 => {
@@ -882,6 +884,63 @@ mod tests {
         for (i, w) in pkt.iter().enumerate() {
             be(b, 0xB9000 + 2 * i as u32, *w);
         }
+    }
+
+    /// Port 0x8200 bit 0 and VDP register 5 bit 11 pick the 32 KB the
+    /// display (and the VDP's interrupt data read) takes from 128 KB of
+    /// VRAM; a 32 KB machine always shows 0xB8000.
+    #[test]
+    fn port_8200_picks_the_displayed_64k() {
+        let mut b = Board::new();
+        // Each bank's first pixel (4 bpp) and interrupt data differ.
+        for (i, w) in [0x0010u16, 0x0020, 0x0030, 0x0040].iter().enumerate() {
+            let a = i << 15;
+            b.vram[a..a + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        b.io_wr(0x8322, WORD, 0x0004); // wreg 4: palette i = i
+        for i in 0..16u16 {
+            b.io_wr(0x8320, WORD, i << 8);
+        }
+        let shown = |b: &mut Board| {
+            b.io_wr(0x8322, WORD, 0x0110); // 320x200x16, rreg 1
+            b.vdp.vcnt = b.vdp.screen_dy();
+            let (row, dx) = (b.vdp.vcnt as usize * crate::vdp::H_VIS, b.vdp.screen_dx());
+            b.vdp.end_line(&b.vram, b.vram_128k);
+            let red = b.vdp.frame[row + dx as usize] >> 16;
+            let int = b.io_rd(0x8320, WORD).swap_bytes() >> 8;
+            // 3-bit red level -> its top bits = the palette index.
+            assert_eq!(red >> 5, int as u32, "display and interrupt data agree");
+            int
+        };
+        let half = |b: &mut Board, hi: bool| {
+            b.io_wr(0x8322, WORD, 0x0005);
+            b.io_wr(0x8320, WORD, (hi as u16) << 11);
+        };
+        // (port value or none, register 5 bit 11, bank with 128 KB)
+        let cases = [
+            (None, false, 3),
+            (None, true, 4),
+            (Some(0), true, 2),
+            (Some(0), false, 1),
+            (Some(1), false, 3),
+            (Some(1), true, 4),
+            (Some(0xFE), true, 2), // only bit 0 counts
+        ];
+        for big in [true, false] {
+            b.vdp.vram_64k_hi = Vdp::new().vram_64k_hi;
+            b.vram_128k = big;
+            for (port, hi, bank) in cases {
+                if let Some(p) = port {
+                    b.io_wr(0x8200, LO, p);
+                }
+                half(&mut b, hi);
+                assert_eq!(shown(&mut b), if big { bank } else { 4 }, "{big} {port:?} {hi}");
+            }
+        }
+        b.io_wr(0x8200, HI, 0x0100); // the other byte lane: no effect
+        assert!(!b.vdp.vram_64k_hi);
+        b.reset();
+        assert!(b.vdp.vram_64k_hi);
     }
 
     #[test]

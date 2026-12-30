@@ -26,6 +26,9 @@ pub struct Vdp {
     intaddr: u16,
     pub borderidx: u8,
     pub genlock_ctrl: u16,
+    /// Mindset II port 0x8200 bit 0: the 64 KB the display reads with
+    /// 128 KB of VRAM, true = 0xB0000-0xBFFFF, false = 0xA0000-0xAFFFF.
+    pub vram_64k_hi: bool,
     pal_genlock: u16,
     /// {B[2:0], G[2:0], R[2:0]}
     pub palette: [u16; 16],
@@ -63,6 +66,7 @@ impl Vdp {
             intaddr: 0,
             borderidx: 0,
             genlock_ctrl: 0,
+            vram_64k_hi: true,
             pal_genlock: 0,
             palette: [0; 16],
             vcnt: 0,
@@ -157,7 +161,8 @@ impl Vdp {
         self.pal_genlock & (1 << i) != 0
     }
 
-    /// Display-bank select (`wreg=5` bit 11): 0xB8000 vs 0xB0000 on 128 KB.
+    /// Display-bank select (`wreg=5` bit 11) on 128 KB: the upper or lower
+    /// 32 KB of the 64 KB that `vram_64k_hi` picks (0xB8000 vs 0xB0000).
     pub fn vram_bank_hi(&self) -> bool {
         self.genlock_ctrl & (1 << 11) != 0
     }
@@ -259,9 +264,14 @@ impl Vdp {
     }
 
     /// Word index in the 64K-word VRAM array for VDP port B address `a14`.
+    /// A 32 KB machine only has the bank at 0xB8000.
     pub fn scan_word(&self, vram_128k: bool, a14: u16) -> usize {
-        let bank = if vram_128k { self.vram_bank_hi() } else { true };
-        0x8000 | (bank as usize) << 14 | (a14 as usize & 0x3FFF)
+        let (hi64, hi32) = if vram_128k {
+            (self.vram_64k_hi, self.vram_bank_hi())
+        } else {
+            (true, true)
+        };
+        (hi64 as usize) << 15 | (hi32 as usize) << 14 | (a14 as usize & 0x3FFF)
     }
 
     /// I/O read. `vram` is the full 128 KB VRAM (byte array).
