@@ -31,7 +31,11 @@ Measurements or recordings would settle these; until then the values are fitted 
 - [ ] **Divide error**: the return address INT 0 pushes on a real 80186.
 - [ ] **Interlace and fixed phase**: exact sync and line lengths, and what VDP register 5 bit 7
       (always 1 here) really shows.
-- [ ] **Composite colours**: compare `--composite` with a capture of the real output.
+- [ ] **Composite levels**: the hue matches a capture of Vyper (ACCURACY.md, "Fixed phase and the
+      composite output"); black level and gain are not measured, and Vyper's outer walls are darker
+      on the real machine.
+- [ ] **Screen position step**: that capture suggests 4 pixel clocks per horizontal step, not the
+      FPGA core's 7.4.
 
 ## Hardware accuracy
 

@@ -127,8 +127,8 @@ impl Vdp {
         self.genlock_ctrl & (1 << 8) != 0
     }
 
-    /// Colour subcarrier phase, in quarter cycles (0-3), at the start of
-    /// the scan line that raster line `v` belongs to. The raster has two
+    /// Colour subcarrier phase of the scan line that raster line `v`
+    /// belongs to, in quarter cycles (0-3). The raster has two
     /// lines per scan line and 910 dots (113.75 subcarrier cycles) per
     /// raster line, so a free-running subcarrier advances half a cycle
     /// per scan line (227.5 cycles, the NTSC standard) and 3/4 of a cycle
@@ -442,7 +442,7 @@ impl Vdp {
         }
         if self.composite {
             let phase = self.line_phase(v);
-            crate::composite::ntsc_line(&mut self.frame[row..row + H_VIS], phase, &mut self.ntsc);
+            crate::composite::ntsc_line(&mut self.frame[row..row + H_VIS], dx, phase, &mut self.ntsc);
         }
     }
 }

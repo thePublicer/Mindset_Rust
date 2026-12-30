@@ -5,22 +5,29 @@
 //! scan line, so each of its 910 positions is one 14.318 MHz pixel clock
 //! of the real line: 4 per subcarrier cycle. A 640-wide pixel is a
 //! quarter cycle and a 320-wide pixel half a cycle. Each line is encoded
-//! as Y + I cos(θ) + Q sin(θ), with θ advancing 90° per position from the
-//! line's starting phase, and decoded the way a plain 1980s TV does it:
-//! luma through a one-cycle box filter (a notch at the subcarrier),
-//! chroma demodulated against the burst and low-passed over two cycles. Fine detail near the subcarrier frequency therefore turns
-//! into artifact colour, whose hue follows the line's phase: with the
-//! standard NTSC phase it alternates every line and moves every frame
-//! (the "flashing" the Developer's Guide mentions), with fixed phase it
-//! stands still. Flat colour areas come through unchanged apart from
-//! chroma blur at their edges.
+//! as Y + I cos(θ) + Q sin(θ), with θ advancing 90° per position, and
+//! decoded the way a plain 1980s TV does it: luma through a one-cycle box
+//! filter (a notch at the subcarrier), chroma demodulated against the
+//! burst and low-passed over two cycles. Fine detail near the subcarrier
+//! frequency therefore turns into artifact colour, whose hue follows the
+//! line's phase: with the standard NTSC phase it alternates every line and
+//! moves every frame (the "flashing" the Developer's Guide mentions), with
+//! fixed phase it stands still. Flat colour areas come through unchanged
+//! apart from chroma blur at their edges.
+//!
+//! θ is counted from the left edge of the picture, not of the raster line:
+//! a composite capture of a real Mindset keeps Vyper's artifact colours
+//! while the game shakes the screen position (see docs/ACCURACY.md).
 
 const LUMA_TAPS: usize = 4;
 const CHROMA_TAPS: usize = 8;
 
-/// cos/sin of 90° steps.
-const COS4: [f32; 4] = [1.0, 0.0, -1.0, 0.0];
-const SIN4: [f32; 4] = [0.0, 1.0, 0.0, -1.0];
+/// cos/sin of θ over one cycle from the picture's left edge. θ there is
+/// 248°, fitted to that capture (245-250° from two separate palettes).
+const EDGE_COS: f32 = -0.374_607;
+const EDGE_SIN: f32 = -0.927_184;
+const COS4: [f32; 4] = [EDGE_COS, -EDGE_SIN, -EDGE_COS, EDGE_SIN];
+const SIN4: [f32; 4] = [EDGE_SIN, EDGE_COS, -EDGE_SIN, -EDGE_COS];
 
 /// Running box average of `src` over `taps` samples centred on each one
 /// (edge samples repeated).
@@ -48,10 +55,12 @@ pub struct Scratch {
 }
 
 /// Encode one 0x00RRGGBB line to composite and decode it in place.
-/// `phase` is the subcarrier phase at position 0 in quarter cycles.
-pub fn ntsc_line(line: &mut [u32], phase: u8, sc: &mut Scratch) {
+/// `left` is the position of the picture's left edge and `phase` the line's
+/// subcarrier phase in quarter cycles (0 on every line with fixed phase).
+pub fn ntsc_line(line: &mut [u32], left: usize, phase: u8, sc: &mut Scratch) {
     let n = line.len();
-    let p0 = phase as usize;
+    // -left modulo 4.
+    let p0 = phase as usize + left * 3;
     for v in [&mut sc.sig, &mut sc.y, &mut sc.ci, &mut sc.cq, &mut sc.i, &mut sc.q] {
         v.resize(n, 0.0);
     }
@@ -94,7 +103,7 @@ mod tests {
         for &c in &[0xFF0000u32, 0x00FF00, 0x2040C0, 0xFFFFFF, 0] {
             for phase in 0..4 {
                 let mut line = vec![c; 752];
-                ntsc_line(&mut line, phase, &mut Scratch::default());
+                ntsc_line(&mut line, 0, phase, &mut Scratch::default());
                 let px = line[376];
                 for sh in [16, 8, 0] {
                     let (a, b) = ((px >> sh & 0xFF) as i32, (c >> sh & 0xFF) as i32);
@@ -113,7 +122,7 @@ mod tests {
             .collect();
         let hue = |phase| {
             let mut l = pattern.clone();
-            ntsc_line(&mut l, phase, &mut Scratch::default());
+            ntsc_line(&mut l, 0, phase, &mut Scratch::default());
             l[376]
         };
         let (a, b) = (hue(0), hue(2));
@@ -122,6 +131,32 @@ mod tests {
         for sh in [16, 8, 0] {
             let s = (a >> sh & 0xFF) + (b >> sh & 0xFF);
             assert!((s as i32 - 255).abs() <= 8, "{a:06x} + {b:06x}");
+        }
+    }
+    /// Vyper's striped walls against a composite capture of a real Mindset
+    /// (hues only: the capture's black level and gain are its own), with
+    /// the picture at every place the screen position can put it.
+    #[test]
+    fn vyper_walls_match_the_real_machine() {
+        let hue = |px: u32| {
+            let c = |sh: u32| (px >> sh & 0xFF) as f32;
+            let (r, g, b) = (c(16), c(8), c(0));
+            (3f32.sqrt() * (g - b)).atan2(2.0 * r - g - b).to_degrees()
+        };
+        // Left and right pixel of the pair, and the capture's colour.
+        for (a, b, real) in [
+            (0xDB4992, 0x494924, 0x321E02), // gate walls: brown
+            (0xDB4992, 0xFFDBFF, 0xFF58E6), // buildings: pink
+            (0xFFDBFF, 0x494924, 0x224C03), // outer walls: green
+        ] {
+            for left in 0..112 {
+                let mut l: Vec<u32> = (0..752)
+                    .map(|h| if (h + 112 - left) & 2 == 0 { a } else { b })
+                    .collect();
+                ntsc_line(&mut l, left, 0, &mut Scratch::default());
+                let d = (hue(l[376]) - hue(real) + 540.0).rem_euclid(360.0) - 180.0;
+                assert!(d.abs() < 20.0, "{:06x} for {real:06x}: {d}°", l[376]);
+            }
         }
     }
 }

@@ -146,8 +146,9 @@ usual DAC beep.
 10. Interlace follows the guide and the BIOS (see "Interlaced display"), but the field bit and
    the exact sync lengths are not documented: register 5 reads bit 7 set always, as in the RTL,
    and every frame is 525 lines.
-11. The composite output (`--composite`) is a model of a plain NTSC TV, not a measured one: box
-   filters for luma and chroma, no comb filter, no colour-burst PLL. Fixed phase is taken to mean
+11. The composite output (`--composite`) is a model of a plain NTSC TV: box filters for luma and
+   chroma, no comb filter, no colour-burst PLL. Only its hue is fitted to a real machine; black
+   level and gain are not. Fixed phase is taken to mean
    that the subcarrier restarts every scan line, with the line length unchanged (see "Fixed phase
    and the composite output").
 
@@ -801,12 +802,36 @@ quarter cycle, 320-wide ones half). Each line is encoded as Y + I cos θ + Q sin
 and decoded with a one-cycle box filter for luma, synchronous demodulation and a two-cycle box
 filter for chroma, then converted back to RGB. The subcarrier phase at a scan line's start is
 continuous with the standard line length: +180° per scan line (227.5 cycles) and +270° per
-525-raster-line frame (262.5 scan lines). With fixed phase it is 0° on every line.
+525-raster-line frame (262.5 scan lines). With fixed phase it is the same on every line.
 
 Checked with a 640x200 two-colour test program: a 1100 pattern decodes as alternating yellow and
 blue lines that turn green and magenta on the next frame, and as solid, steady magenta with fixed
 phase; flat colours come through unchanged (unit tests check both). Vyper's striped walls at
-frame 6000 become a solid rose under `--composite`. Not modelled: whether fixed phase lengthens
+frame 6000 become a solid brown under `--composite`.
+
+Hue against a real machine: Tech Time Traveller's video "Accelerated graphics in 1984! The Mindset"
+(43:00-44:30) shows Vyper through a real Mindset's composite output. The flat colours give the
+capture's levels and tint; with those removed, the striped areas give the phase at the picture's
+left edge: 250° from the normal palette and 245-250° from the bright one of the hit flashes. The
+emulator uses 248°. (The FPGA simulator's preview uses -45° at the frame's edge, which is 225° at
+the default position.)
+
+| Stripes | Real capture | Emulator |
+|---|---|---|
+| rose / olive (gate walls) | brown (50,30,2) | (127,79,0) |
+| rose / white (buildings) | hot pink (255,88,230) | (246,107,255) |
+| white / olive (outer walls) | dark green (34,76,3) | green, much brighter |
+
+The emulator's dark colours are lighter because the capture crushes black: it shows flat olive
+(73,73,36) as (2,4,1). That does not fully explain the outer walls.
+
+The real hues stay the same while Vyper shakes the screen position, so the phase is counted from
+the picture's left edge. It used to be counted from the raster line's, which turned the hue with
+every shake (orange buildings flashing white-green). In the capture two position steps move the
+picture about 7.5 positions, so a real step seems to be 4 clocks, exactly one subcarrier cycle,
+which would explain why the hue holds. The emulator keeps the FPGA core's 7.4 per step.
+
+Not modelled: whether fixed phase lengthens
 the line to 228 cycles (912 clocks; that would also change the line and frame timing) or restarts
 the subcarrier at each line, since both give the same picture. The emulator keeps the timing.
 The composite view costs host speed (the DOS boot runs at ~490% of real time instead of ~1450%).
