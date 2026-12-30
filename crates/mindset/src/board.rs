@@ -12,6 +12,7 @@ use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
 use crate::iotrap::IoTrap;
 use crate::keyboard::KeyMatrix;
+use crate::printer::Printer;
 use crate::rs232::Rs232;
 use crate::sasi::Sasi;
 use crate::timing::*;
@@ -68,6 +69,8 @@ pub struct Board {
     pub sasi: Sasi,
     /// Slot 1 RS-232 module (fitted when `rs232.enabled`).
     pub rs232: Rs232,
+    /// Slot 3 printer module (fitted when `printer.enabled`).
+    pub printer: Printer,
 
     pub vdp: Vdp,
     pub gcp: Gcp,
@@ -148,6 +151,7 @@ impl Board {
             carts: [Cart::new(0x10000), Cart::new(0x8000)],
             sasi: Sasi::new(),
             rs232: Rs232::default(),
+            printer: Printer::default(),
             vdp: Vdp::new(),
             gcp: Gcp::default(),
             iotrap: IoTrap::new(),
@@ -197,6 +201,7 @@ impl Board {
         self.audio.reset();
         self.sasi.reset();
         self.rs232.reset(self.now);
+        self.printer.reset();
         self.sys_t = self.now;
         self.snd_t = self.now;
         self.stereo_t = self.now;
@@ -577,6 +582,10 @@ impl Board {
                     self.sasi.peek(reg, id) as u16
                 }
             }
+            0x8140..=0x817F => {
+                let id = self.module_id_mode();
+                self.printer.read(self.now, (port >> 1) as u8, id) as u16
+            }
             0x8280..=0x8283 if lo => self.sys.host_read(a0) as u16,
             0x82A0..=0x82A3 if lo => self.snd.host_read(a0) as u16,
             0x8300 | 0x8301 => 0,
@@ -611,6 +620,10 @@ impl Board {
             0x8100..=0x813F if lo => {
                 let id = self.module_id_mode();
                 self.sasi.write((port >> 4) as u8, b, id);
+            }
+            0x8140..=0x817F if lo => {
+                let id = self.module_id_mode();
+                self.printer.write(self.now, (port >> 1) as u8, b, id);
             }
             // Mindset II: the 64 KB the display reads (INT EEh AH=42h).
             0x8200 if lo => self.vdp.vram_64k_hi = b & 1 != 0,

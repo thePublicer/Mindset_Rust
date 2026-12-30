@@ -25,6 +25,7 @@ pub enum Cmd {
     Reset,
     Restart,
     Screenshot,
+    EjectPage,
     Save,
     /// Open the settings menu in the window.
     Settings,
@@ -122,6 +123,7 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         item("Take a Screenshot", Cmd::Screenshot)
             .key('S')
             .enable(runs),
+        item("Eject the Printed Page", Cmd::EjectPage).enable(runs && menu.prints()),
         Node::Line,
         item("Save Settings", Cmd::Save).key('s'),
     ];
@@ -210,6 +212,7 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         item("Stereo Sound Module", Cmd::Toggle(Item::Stereo)).check(a.stereo),
         Node::Sub("Hard Disk".into(), hd),
         Node::Sub("RS-232 Module".into(), rs232),
+        item("Printer", Cmd::Toggle(Item::Printer)).check(a.printer.is_some()),
         cart(0),
         cart(1),
     ];

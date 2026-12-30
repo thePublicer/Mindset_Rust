@@ -14,6 +14,7 @@ use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, Window
 
 use crate::menu::{Action, Key as MenuKey, Menu, Pick};
 use crate::menubar::{self, Bar, Cable, Cmd};
+use crate::printer::Printer;
 use crate::serial::TcpBridge;
 use crate::videoin::VideoIn;
 use crate::Args;
@@ -529,6 +530,7 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
         Cmd::Reset => return Action::Reset,
         Cmd::Restart => return Action::Restart,
         Cmd::Screenshot => return Action::Screenshot,
+        Cmd::EjectPage => return Action::EjectPage,
         Cmd::Save => return Action::Save,
         Cmd::Quit => return Action::Quit,
         Cmd::Pick(_) | Cmd::Pause | Cmd::Settings | Cmd::Keys => return Action::None,
@@ -656,6 +658,7 @@ pub fn run(
     wanted: Args,
     problem: Option<String>,
     bridge: &mut Option<TcpBridge>,
+    printer: &mut Option<Printer>,
     video_in: Option<VideoIn>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
@@ -891,7 +894,12 @@ pub fn run(
                         }
                         Action::Restart => {
                             let first = args.bios.is_none() && args.rom_dir.is_none();
-                            let r = restart(m, args, &mut menu, bridge);
+                            // What was sent before belongs to the old machine.
+                            if let Some(p) = printer.as_mut() {
+                                p.pump(m);
+                            }
+                            let r = restart(m, args, &mut menu, bridge)
+                                .and_then(|()| Printer::change(printer, &args.printer, m));
                             if r.is_ok() {
                                 // The first ROM: start with it from now on.
                                 if first && args.saved_start && !args.settings.exists() {
@@ -918,6 +926,13 @@ pub fn run(
                             }
                             menu.say(s);
                         }),
+                        Action::EjectPage => {
+                            if let Some(p) = printer.as_mut() {
+                                p.eject();
+                                menu.say("The page is out.");
+                            }
+                            Ok(())
+                        }
                         Action::Save => crate::settings::save(&args.settings, &menu.args)
                             .map(|()| {
                                 eprintln!("saved {}", args.settings.display());
@@ -997,6 +1012,10 @@ pub fn run(
                 }
                 if let Some(b) = bridge.as_mut() {
                     b.pump(&mut m.board.rs232);
+                }
+                if let Some(s) = printer.as_mut().and_then(|p| p.pump(m)) {
+                    win.set_title(&s);
+                    notice = Some(Instant::now() + Duration::from_secs(4));
                 }
                 let n = frame_no.load(Ordering::Acquire);
                 if n != last_shown {
@@ -1330,6 +1349,41 @@ mod tests {
         menu.args.rs232 = None;
         restart(&mut m, &mut args, &mut menu, &mut bridge).unwrap();
         assert!(bridge.is_none() && !m.board.rs232.enabled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn printer_keeps_its_paper_over_a_restart() {
+        let dir = folder("printer");
+        let (mut args, mut m, mut menu) = setup(&dir, &[]);
+        let mut printer = None;
+        let again = |args: &mut Args, m: &mut Machine, menu: &mut Menu, p: &mut _| {
+            restart(m, args, menu, &mut None).and_then(|()| Printer::change(p, &args.printer, m))
+        };
+        let send = |m: &mut Machine, p: &mut Option<Printer>, s: &[u8]| {
+            let bytes = s.iter().map(|b| mindset::printer::Sent::Byte(*b));
+            m.board.printer.out.extend(bytes);
+            p.as_mut().unwrap().pump(m);
+        };
+        let pages = dir.join("pages");
+        menu.args.printer = Some(pages.clone());
+        assert!(!menu.prints());
+        again(&mut args, &mut m, &mut menu, &mut printer).unwrap();
+        assert!(m.board.printer.enabled && menu.prints());
+        // Graphics: these tests have no letters in their ROM.
+        send(&mut m, &mut printer, b"\x1bK\x01\x00\xff\r\n");
+        again(&mut args, &mut m, &mut menu, &mut printer).unwrap();
+        send(&mut m, &mut printer, b"\x1bK\x01\x00\xff\r\n");
+        // Taking it off writes the one page.
+        menu.args.printer = None;
+        again(&mut args, &mut m, &mut menu, &mut printer).unwrap();
+        assert!(printer.is_none() && !m.board.printer.enabled && !menu.prints());
+        assert_eq!(std::fs::read_dir(&pages).unwrap().count(), 1);
+        // A folder that can't be made: no printer, but a machine.
+        std::fs::write(dir.join("file"), "x").unwrap();
+        menu.args.printer = Some(dir.join("file"));
+        assert!(again(&mut args, &mut m, &mut menu, &mut printer).is_err());
+        assert!(printer.is_none() && !m.board.printer.enabled);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

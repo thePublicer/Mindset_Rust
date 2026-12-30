@@ -21,6 +21,8 @@ pub enum Action {
     Restart,
     Reset,
     Screenshot,
+    /// Push the page out of the printer.
+    EjectPage,
     Save,
     Quit,
 }
@@ -93,6 +95,8 @@ pub enum Item {
     HdReadonly,
     HdType,
     HdRam,
+    Printer,
+    EjectPage,
     Cable,
     TcpPort,
     Baud,
@@ -302,35 +306,43 @@ impl Menu {
         let file = |p: &Option<PathBuf>, none: &str| p.as_ref().map_or(none.into(), |p| name_of(p));
         let more = || String::from(">");
         let mut v = match self.page {
-            Page::Main => vec![
-                row("Resume", String::new(), Item::Resume),
-                row(
-                    "Floppy A:",
-                    file(&a.floppy[0], "(empty)"),
-                    Item::Open(Page::Files(Pick::Floppy(0))),
-                ),
-                row(
-                    "Floppy B:",
-                    file(&a.floppy[1], "(empty)"),
-                    Item::Open(Page::Files(Pick::Floppy(1))),
-                ),
-                row(
-                    "Save changes to floppy images",
-                    onoff(a.save_disks),
-                    Item::KeepFloppies,
-                ),
-                row("Display and sound", more(), Item::Open(Page::Display)),
-                row("Keyboard and mouse", more(), Item::Open(Page::Input)),
-                row(
-                    "Machine, hard disk, cartridges",
-                    more(),
-                    Item::Open(Page::Machine),
-                ),
-                row("Take a screenshot", String::new(), Item::Screenshot),
-                row("Reset the machine", String::new(), Item::Reset),
-                row("Save settings", String::new(), Item::Save),
-                row("Quit", String::new(), Item::Quit),
-            ],
+            Page::Main => {
+                let mut v = vec![
+                    row("Resume", String::new(), Item::Resume),
+                    row(
+                        "Floppy A:",
+                        file(&a.floppy[0], "(empty)"),
+                        Item::Open(Page::Files(Pick::Floppy(0))),
+                    ),
+                    row(
+                        "Floppy B:",
+                        file(&a.floppy[1], "(empty)"),
+                        Item::Open(Page::Files(Pick::Floppy(1))),
+                    ),
+                    row(
+                        "Save changes to floppy images",
+                        onoff(a.save_disks),
+                        Item::KeepFloppies,
+                    ),
+                    row("Display and sound", more(), Item::Open(Page::Display)),
+                    row("Keyboard and mouse", more(), Item::Open(Page::Input)),
+                    row(
+                        "Machine, hard disk, cartridges",
+                        more(),
+                        Item::Open(Page::Machine),
+                    ),
+                    row("Take a screenshot", String::new(), Item::Screenshot),
+                    row("Reset the machine", String::new(), Item::Reset),
+                    row("Save settings", String::new(), Item::Save),
+                    row("Quit", String::new(), Item::Quit),
+                ];
+                if self.prints() {
+                    let eject = row("Eject the printed page", String::new(), Item::EjectPage);
+                    let at = v.iter().position(|r| r.item == Item::Reset);
+                    v.insert(at.unwrap_or(v.len()), eject);
+                }
+                v
+            }
             Page::Display => vec![
                 row("Window size", format!("{}x", a.scale), Item::Scale),
                 row(
@@ -433,6 +445,11 @@ impl Menu {
                     ),
                     row("RAM disk", onoff(a.hd_ram), Item::HdRam),
                     row("RS-232 module", self.cable(), Item::Open(Page::Serial)),
+                    row(
+                        "Printer",
+                        a.printer.as_deref().map_or("off".into(), name_of),
+                        Item::Printer,
+                    ),
                     row("Cartridge 1", cart(0), Item::Open(Page::Cart(0))),
                     row("Cartridge 2", cart(1), Item::Open(Page::Cart(1))),
                 ]
@@ -522,6 +539,11 @@ impl Menu {
         v
     }
 
+    /// The running machine has a printer.
+    pub fn prints(&self) -> bool {
+        self.applied.iter().any(|o| o.starts_with("--printer"))
+    }
+
     /// What the RS-232 module is connected to, in words.
     fn cable(&self) -> String {
         match self.args.rs232.as_deref() {
@@ -608,6 +630,7 @@ impl Menu {
                 }
             }
             Item::Screenshot => return Action::Screenshot,
+            Item::EjectPage => return Action::EjectPage,
             Item::Reset => return Action::Reset,
             Item::Save => return Action::Save,
             Item::Quit => return Action::Quit,
@@ -693,6 +716,16 @@ impl Menu {
                 a.hd_ram = !a.hd_ram;
                 if a.hd_ram {
                     self.message = "Its files are lost on restart and on exit.".into();
+                }
+                false
+            }
+            Item::Printer => {
+                a.printer = match a.printer {
+                    Some(_) => None,
+                    None => Some(settings::print_dir()),
+                };
+                if let Some(p) = &a.printer {
+                    self.message = format!("After a restart, pages go to {}", p.display());
                 }
                 false
             }

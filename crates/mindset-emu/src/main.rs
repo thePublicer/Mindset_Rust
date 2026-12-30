@@ -20,6 +20,7 @@ mod menubar;
 mod pointer;
 #[cfg(feature = "window")]
 mod screen;
+mod printer;
 mod serial;
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 mod settings;
@@ -90,6 +91,10 @@ Machine:
                         (nothing plugged in), loopback (TXD->RXD, RTS->CTS,
                         DTR->DSR plug) or tcp:<port> (server on 127.0.0.1)
   --rs232-baud <n>      Baud rate of the TCP end, 8N1 (default 9600)
+  --printer <folder>    Fit the printer module (Slot 3) with a dot-matrix printer
+                        that understands Epson FX codes; every page becomes a PNG
+                        in the folder. A name ending in .prn, .bin or .txt is a
+                        file instead, for the bytes as they were sent
 
 Run mode:
   --headless            No window
@@ -171,6 +176,7 @@ struct Args {
     hd_ram: bool,
     hd_type: Option<u8>,
     rs232: Option<String>,
+    printer: Option<PathBuf>,
     rtc: Option<String>,
     mouse_on_a: bool,
     beeper_hz: u32,
@@ -241,6 +247,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         hd_ram: false,
         hd_type: None,
         rs232: None,
+        printer: None,
         rtc: None,
         mouse_on_a: false,
         beeper_hz: 2400,
@@ -323,6 +330,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     v => return Err(format!("--mouse-port: {v} (a or b)")),
                 }
             }
+            "--printer" => a.printer = Some(val("--printer")?.into()),
             "--rs232" => a.rs232 = Some(val("--rs232")?),
             "--rs232-baud" => {
                 a.rs232_baud = val("--rs232-baud")?
@@ -646,6 +654,7 @@ fn build(args: &Args) -> Result<Machine, String> {
         m.board.rs232.enabled = true;
         serial::plug(&mut m.board.rs232, args)?;
     }
+    m.board.printer.enabled = args.printer.is_some();
     m.board.vdp.composite = args.composite;
     eprintln!(
         "Mindset {}: {} KB RAM, {} KB VRAM, {} KB BIOS",
@@ -769,6 +778,16 @@ fn run() -> Result<(), String> {
         serial::plug(&mut m.board.rs232, &args)?;
         problem.get_or_insert(e);
     }
+    let mut printer = match printer::Printer::plug(&args.printer, &m) {
+        Err(e) if saved_start && !args.headless => {
+            eprintln!("{e}");
+            args.printer = None;
+            m.board.printer.enabled = false;
+            problem.get_or_insert(e);
+            None
+        }
+        r => r?,
+    };
     let mut video_in = None;
     if let Some(spec) = args.genlock.clone() {
         match videoin::VideoIn::open(&spec) {
@@ -843,6 +862,9 @@ fn run() -> Result<(), String> {
                 v.feed(&mut m);
             }
             m.run_frame();
+            if let Some(p) = &mut printer {
+                p.pump(&mut m);
+            }
             let s = m.board.audio.take_samples();
             if let Some(w) = &mut wav {
                 w.write(&s).map_err(|e| format!("wav: {e}"))?;
@@ -856,6 +878,7 @@ fn run() -> Result<(), String> {
             wanted,
             problem,
             &mut bridge,
+            &mut printer,
             video_in,
             #[cfg(feature = "audio")]
             sound.as_ref(),
@@ -887,6 +910,9 @@ fn run() -> Result<(), String> {
         m.board.rp_cpu_clocks, m.board.rp_gcp_clocks
     );
 
+    if let Some(p) = printer {
+        p.finish(&mut m);
+    }
     if let (Some(w), Some(p)) = (wav, &args.wav) {
         w.finish().map_err(|e| format!("{}: {e}", p.display()))?;
         eprintln!("saved {}", p.display());

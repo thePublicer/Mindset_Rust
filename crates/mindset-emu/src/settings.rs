@@ -56,6 +56,11 @@ pub fn picture_dir() -> PathBuf {
     d
 }
 
+/// Where printed pages go when the menu fits the printer.
+pub fn print_dir() -> PathBuf {
+    picture_dir().join("Mindset Prints")
+}
+
 /// The options in a settings file, as command-line arguments.
 pub fn parse(text: &str) -> Vec<String> {
     let mut v = Vec::new();
@@ -123,6 +128,9 @@ pub fn machine_options(a: &Args) -> Vec<String> {
     }
     if let Some(kb) = a.ram_kb {
         v.push(format!("--ram {kb}"));
+    }
+    if let Some(p) = &a.printer {
+        v.push(format!("--printer {}", absolute(p)));
     }
     if let Some(t) = a.hd_type {
         v.push(format!("--hd-type {t}"));
@@ -199,7 +207,7 @@ mod tests {
         let line = "--bios /r/boot rom.rom --mindset2 --ram 384 --stereo --nvram /n \
                     --cart1-lo /a,/b --cart1-hi /c,/d --cart2-nvram-file /v \
                     --floppy-a /f/my disk.imd --save-disks --hd /h.hdv --hd-type 2 --hd-ram \
-                    --hd-readonly --rs232 loopback --rs232-baud 1200 --genlock /g.png \
+                    --hd-readonly --printer /p/my pages --rs232 loopback --rs232-baud 1200 --genlock /g.png \
                     --composite --scale 2 --volume 40 --beeper-hz 1800 --mouse-port a \
                     --no-ghosting --mute";
         // Split at options only: two of the paths contain spaces.

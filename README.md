@@ -24,6 +24,7 @@ follows MAME's `mindset.cpp`.
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, `--midi` note capture, Stereo Sound Module (`--stereo`: second CSP on the right channel, verified through the BIOS sound calls) |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it; `--hd-ram` adds a formatted RAM disk (`D:` beside `--hd`, else `C:`) |
 | RS-232 | Working | Slot 1 INS8250 module (`--rs232`): BIOS detects it, DOS `AUX` sends and receives over a TCP bridge or a loopback plug |
+| Printer | Working | Slot 3 parallel module with an Epson-style dot-matrix printer (`--printer`): every page becomes a PNG; verified with DOS `PRN`, Print Screen, programs that write to the PC's printer ports, and GEM Paint |
 
 Verified headless: M1001 v1.7 and Mindset II v2.10 POST, the animated logo, MS-DOS 2.11 to
 the prompt from floppy and from hard disk, Odesta Chess 7.0 (copy-protected) to its board
@@ -60,7 +61,7 @@ copy is [online](https://thepublicer.github.io/mindset_computer_doc/tools/emulat
 The page has two floppies (changes are kept when you save the disk as an `.img`), two cartridges,
 sound with the stereo module, mouse, gamepads and a joystick for touch screens. It also runs
 `.COM` programs, from a cartridge that it makes itself. It asks for the
-system ROM and remembers it in the browser. The hard disk, RS-232, genlock and composite view are
+system ROM and remembers it in the browser. The hard disk, RS-232, printer, genlock and composite view are
 only in the program. `crates/mindset-web` is the part between the page and `crates/mindset`.
 
 ## Run
@@ -80,7 +81,7 @@ size. Windows has no shortcuts, because Mindset software uses Ctrl and Alt itsel
 The same settings are in a menu drawn in the window, which is the only one on Linux: right-click or
 press Ctrl+Shift+M (use the keys while the Mindset has the mouse). It pauses the machine and changes floppies, window size, RGB or composite
 picture, volume, genlock picture or video, mouse port and ghost keys at once; the system ROM,
-memory, stereo module, hard disk, RAM disk, RS-232 module and cartridges take effect with "Restart
+memory, stereo module, hard disk, RAM disk, RS-232 module, printer and cartridges take effect with "Restart
 with these settings". With the RS-232 module fitted, its cable (nothing, loopback plug or a TCP
 port), port number and speed change at once. Arrow keys, Enter
 and Esc or the mouse work it; in a file list, a letter jumps to a name and Tab shows all files.
@@ -145,6 +146,15 @@ DOS's NV-RAMDISK moves to the next drive letter.
 RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),
 so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);
 `--rs232 loopback` fits a loopback plug, `--rs232 none` the bare module.
+
+Printer (Slot 3): `--printer pages` puts every printed page into the folder `pages`, as
+`page-001.png` and so on (8.5 x 11 inches at 240 dots an inch); older pages are never overwritten.
+The menu calls it "Printer" and uses the folder `Mindset Prints` in Pictures, or in the current
+folder when started from a terminal. The printer understands the codes of Epson's FX-80: text styles,
+line spacing, tabs and all graphics densities. For programs that send a carriage return without a line
+feed (GEM), it feeds the paper by itself. A page is written when it is full, at a form feed, after two
+quiet seconds (and again if more comes), and at the end; "Eject the printed page" starts a new one.
+`--printer out.prn` writes the bytes to a file instead, for a real printer or another program.
 
 Headless runs can type and use the joystick and mouse: `--type '1800:dir\n'` types `dir` and Return from frame 1800,
 `--joy 2800:L1` holds left + button 1 from frame 2800 (`--joy 3000:` releases),

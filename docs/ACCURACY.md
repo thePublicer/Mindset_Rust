@@ -874,3 +874,32 @@ Not modelled: whether fixed phase lengthens
 the line to 228 cycles (912 clocks; that would also change the line and frame timing) or restarts
 the subcarrier at each line, since both give the same picture. The emulator keeps the timing.
 The composite view costs host speed (the DOS boot runs at ~490% of real time instead of ~1450%).
+
+## Printer module
+
+The RTL has no printer module: this one is a deviation, in Slot 3 (`8140h`-`817Fh`) because the
+stereo, RS-232 and SASI modules have the first three. Both BIOSes look for module ID `70h` in all six
+slots. The module is an Intel 8255 (the chip on a photo of the real board is a P8255A-5), low byte
+lane only, register = `port[2:1]`:
+
+| Port | 8255 | Use in the BIOS |
+| :--- | :--- | :--- |
+| base + 0 | A, out | Data |
+| base + 2 | B, in | Status: bit 7 BUSY, 6 -ACK, 5 paper out, 4 selected, 3 -ERROR |
+| base + 4 | C, out | `19h` then `18h` is a strobe; `1Ch` then `18h` a reset |
+| base + 6 | control | `82h` at power-on: A and C out, B in |
+
+The status bits are worked out from what `INT 17h` does with them (`XOR C8h`), the control bits from
+the values it writes; bit 4 of the control, always 1, has no effect here. The module's interrupt is not
+modelled, since the BIOS doesn't use it. After each strobe BUSY lasts 50 us, which is a guess.
+
+The printer (`crates/mindset/src/epson.rs`) follows Epson's codes, not one printer's look. Its letters
+are the 8 x 8 ones in the BIOS ROM (`FF66Eh`: 128-255, `FFA6Eh`: 0-127), dots are drawn as rectangles
+without ink spread, and letters sent by a program (`ESC &`), proportional spacing and the italic set at
+128-255 are left out. Line feeds after a CR alone are decided for each page: a page is drawn both ways
+until a line feed comes (then CR only moves the head) or the page ends without one.
+
+Checked on BIOS 1.07 and 2.10, which gave the same pictures dot for dot: DOS `PRN`, Print Screen,
+`INT EEh` function `23h`, a program that writes to `3BCh`-`3BEh`, and GEM Paint with the Epson driver of
+Tandy's GEM 1.2. The boot without `--printer` has the same instruction count as before. Nothing was
+compared with a real Mindset or a real printout.
