@@ -13,6 +13,8 @@ use mindset::{Config, Machine, Model, RomSet, Rtc};
 #[cfg(feature = "gamepad")]
 mod gamepad;
 #[cfg(feature = "window")]
+mod debug;
+#[cfg(feature = "window")]
 mod menu;
 #[cfg(feature = "window")]
 mod menubar;
@@ -123,6 +125,12 @@ Run mode:
                         Without it, transparent colours show black
 
 Debug:
+  --debug               Open the debug window at startup (memory and graphics;
+                        Ctrl+Shift+D in the window)
+  --debug-dump <folder> At the end, save the machine there: memory.bin (the 1 MB
+                        that the processor sees), state.txt (registers, display,
+                        palette, last blits), screen.png and graphics.png (the
+                        debug window's graphics page)
   --trace               Log every instruction (very slow)
   --trace-from <frame>  Start the instruction log at this frame (headless)
   --io-log              Log every I/O access
@@ -207,6 +215,8 @@ struct Args {
     mouse_grab: bool,
     menu: bool,
     menu_keys: String,
+    debug: bool,
+    debug_dump: Option<PathBuf>,
     /// Started from the saved settings (or nothing), e.g. by a double-click:
     /// problems are shown in the window, since there may be no terminal.
     saved_start: bool,
@@ -277,6 +287,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         mouse_grab: false,
         menu: false,
         menu_keys: String::new(),
+        debug: false,
+        debug_dump: None,
         saved_start: false,
     };
     let mut it = args.into_iter();
@@ -417,6 +429,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--pad-log" => a.pad_log = true,
             "--mouse-grab" => a.mouse_grab = true,
             "--menu" => a.menu = true,
+            "--debug" => a.debug = true,
+            "--debug-dump" => a.debug_dump = Some(val("--debug-dump")?.into()),
             "--menu-keys" => {
                 a.menu_keys = val("--menu-keys")?;
                 if let Some(c) = a.menu_keys.chars().find(|c| !"mudlrebt.".contains(*c)) {
@@ -490,8 +504,32 @@ fn rtc_of<T: Datelike + Timelike>(t: T) -> Rtc {
 }
 
 pub fn save_png(path: &std::path::Path, frame: &[u32]) -> std::io::Result<()> {
+    save_picture(path, frame, H_VIS, V_VIS)
+}
+
+/// Save the machine's memory and state as files in a folder.
+fn dump(dir: &Path, m: &Machine) -> Result<(), String> {
+    let save = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("memory.bin"), mindset::debug::memory(m))?;
+        std::fs::write(dir.join("state.txt"), mindset::debug::report(m))?;
+        #[cfg(feature = "window")]
+        save_picture(
+            &dir.join("graphics.png"),
+            &debug::graphics(m),
+            debug::W,
+            debug::H,
+        )?;
+        save_png(&dir.join("screen.png"), m.frame())
+    };
+    save().map_err(|e| format!("{}: {e}", dir.display()))?;
+    eprintln!("saved {}", dir.display());
+    Ok(())
+}
+
+fn save_picture(path: &Path, frame: &[u32], w: usize, h: usize) -> std::io::Result<()> {
     let f = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), H_VIS as u32, V_VIS as u32);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().map_err(std::io::Error::other)?;
@@ -831,6 +869,9 @@ fn run() -> Result<(), String> {
     if args.midi.is_some() {
         m.record();
     }
+    if args.debug_dump.is_some() {
+        m.board.gcp.recent = Some(Default::default());
+    }
     let start = Instant::now();
     if args.headless {
         let frames = args.frames.unwrap_or(300);
@@ -924,6 +965,9 @@ fn run() -> Result<(), String> {
     if let Some(p) = &args.screenshot {
         save_png(p, m.frame()).map_err(|e| format!("{}: {e}", p.display()))?;
         eprintln!("saved {}", p.display());
+    }
+    if let Some(p) = &args.debug_dump {
+        dump(p, &m)?;
     }
     if args.save_disks {
         for (p, d) in args.floppy.iter().zip(&mut m.board.fdc.drives) {

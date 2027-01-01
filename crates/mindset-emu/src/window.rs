@@ -12,6 +12,7 @@ use mindset::vdp::{H_VIS, V_VIS};
 use mindset::Machine;
 use minifb::{Key as HK, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
+use crate::debug::{Act, DebugWindow, Page as DebugPage};
 use crate::menu::{Action, Key as MenuKey, Menu, Pick};
 use crate::menubar::{self, Bar, Cable, Cmd};
 use crate::printer::Printer;
@@ -441,7 +442,7 @@ fn open_window(scale: usize) -> Result<(Window, f64), String> {
 /// before then calls a null pointer. Give the new window a handler until
 /// minifb sets its own.
 #[cfg(target_os = "macos")]
-fn ignore_early_keys(win: &Window) {
+pub fn ignore_early_keys(win: &Window) {
     use std::ffi::c_void;
     extern "C" fn key(_data: *mut c_void, _key: i32, _state: i32) {}
     extern "C" fn char(_data: *mut c_void, _char: u32) {}
@@ -459,7 +460,7 @@ fn ignore_early_keys(win: &Window) {
 }
 
 /// A host key as menu input.
-fn menu_key(k: HK) -> Option<MenuKey> {
+pub fn menu_key(k: HK) -> Option<MenuKey> {
     Some(match k {
         HK::Up => MenuKey::Up,
         HK::Down => MenuKey::Down,
@@ -533,7 +534,12 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
         Cmd::EjectPage => return Action::EjectPage,
         Cmd::Save => return Action::Save,
         Cmd::Quit => return Action::Quit,
-        Cmd::Pick(_) | Cmd::Pause | Cmd::Settings | Cmd::Keys => return Action::None,
+        Cmd::Pick(_)
+        | Cmd::Pause
+        | Cmd::Settings
+        | Cmd::Keys
+        | Cmd::Debug(_)
+        | Cmd::Dump => return Action::None,
     }
     Action::Live
 }
@@ -640,6 +646,16 @@ fn restart(
     Ok(())
 }
 
+/// Save the machine's memory and state in a new folder (see `picture_dir`).
+fn dump(m: &Machine) -> Result<String, String> {
+    let name = chrono::Local::now()
+        .format("mindset-debug-%Y%m%d-%H%M%S")
+        .to_string();
+    let dir = crate::settings::picture_dir().join(name);
+    crate::dump(&dir, m)?;
+    Ok(format!("Saved {}", dir.display()))
+}
+
 /// Save the picture as a new PNG (see `picture_dir`).
 fn screenshot(frame: &[u32]) -> Result<String, String> {
     let name = chrono::Local::now()
@@ -740,6 +756,9 @@ pub fn run(
         let mut retry: Option<Action> = None;
         let mut asked_restart = false;
         let mut notice: Option<Instant> = None;
+        let mut debug: Option<DebugWindow> = None;
+        let mut open_debug = args.debug.then_some(DebugPage::Memory);
+        let mut debug_chord = false;
         while !quit
             && !crate::pointer::quit_requested()
             && win.is_open()
@@ -763,7 +782,18 @@ pub fn run(
                         paused.store(true, Ordering::Release);
                         menubar::alert(&mut win, "Keys in the window", menubar::KEYS);
                     }
-                    Cmd::Pause => pause = !pause,
+                    Cmd::Pause => {
+                        pause = !pause;
+                        if let Some(d) = &mut debug {
+                            d.stale();
+                        }
+                    }
+                    Cmd::Debug(p) => open_debug = Some(p),
+                    Cmd::Dump => {
+                        let r = dump(&shared.lock().unwrap());
+                        win.set_title(&r.unwrap_or_else(|e| e));
+                        notice = Some(Instant::now() + Duration::from_secs(4));
+                    }
                     Cmd::Settings if !menu.open => {
                         menu.show();
                     }
@@ -787,7 +817,32 @@ pub fn run(
             let chord = ctrl_shift(&all_held) && all_held.contains(&HK::M);
             let left = win.get_mouse_down(MouseButton::Left);
             let right = win.get_mouse_down(MouseButton::Right);
-            let [left_press, right_press] = presses.poll(&mut win, [left, right]);
+            let mut pressed = presses.poll(&mut win, [left, right]);
+            // Only counted for both windows together.
+            if debug.is_some() && !crate::pointer::over(&mut win) {
+                pressed = [false; 2];
+            }
+            let [left_press, right_press] = pressed;
+            // The debug window opens when its keys are up again: it would get
+            // their release, and the Mindset would see them held.
+            let down = |k: &[HK]| all_held.iter().any(|h| k.contains(h));
+            if ctrl_shift(&all_held) && all_held.contains(&HK::D) {
+                debug_chord = true;
+            } else if debug_chord
+                && !down(&[
+                    HK::D,
+                    HK::LeftCtrl,
+                    HK::RightCtrl,
+                    HK::LeftShift,
+                    HK::RightShift,
+                ])
+            {
+                debug_chord = false;
+                if !menu.waiting() {
+                    open_debug = Some(DebugPage::Memory);
+                }
+            }
+            let elsewhere = debug.as_mut().is_some_and(|d| d.has_keys());
             // Right-click opens the menu too, unless the Mindset has the mouse.
             let right_click = right_press
                 && !menu.open
@@ -926,6 +981,11 @@ pub fn run(
                             }
                             menu.say(s);
                         }),
+                        Action::Debug => {
+                            menu.open = false;
+                            open_debug = Some(DebugPage::Memory);
+                            Ok(())
+                        }
                         Action::EjectPage => {
                             if let Some(p) = printer.as_mut() {
                                 p.eject();
@@ -964,6 +1024,10 @@ pub fn run(
                     mouse_from = Some(Instant::now() + Duration::from_millis(150));
                 }
                 paused.store(menu.pauses() || pause, Ordering::Release);
+                if elsewhere {
+                    // Releases go to the debug window.
+                    blocked = all_held.clone();
+                }
                 blocked.retain(|k| all_held.contains(k));
                 let now_held: Vec<HK> = if menu.open {
                     Vec::new()
@@ -1083,6 +1147,55 @@ pub fn run(
             };
             screen.show(&mut win, picture, H_VIS, V_VIS)?;
             bar.sync(&mut win, &menu, pause);
+            if let Some(page) = open_debug.take() {
+                mouse.release(&mut win, &mut shared.lock().unwrap());
+                match &mut debug {
+                    Some(d) => {
+                        d.debug.show(page);
+                        d.stale();
+                    }
+                    None => match DebugWindow::open(page, &win) {
+                        Ok(d) => debug = Some(d),
+                        Err(e) => eprintln!("debug window: {e}"),
+                    },
+                }
+            }
+            if debug.as_ref().is_some_and(|d| !d.is_open()) {
+                debug = None;
+                // It may have been the only way to go on (Linux has no bar).
+                pause = false;
+                shared.lock().unwrap().board.gcp.recent = None;
+            }
+            if let Some(d) = &mut debug {
+                let stands = pause || menu.pauses();
+                for a in d.update(&shared, frame_no.load(Ordering::Acquire), stands)? {
+                    if a == Act::Pause {
+                        pause = !pause;
+                        continue;
+                    }
+                    let mut g = shared.lock().unwrap();
+                    match a {
+                        Act::Dump => {
+                            let r = dump(&g);
+                            d.debug.say(r.unwrap_or_else(|e| e));
+                        }
+                        // The first press only stops the machine.
+                        _ if menu.pauses() => {}
+                        _ if !pause => {
+                            pause = true;
+                            paused.store(true, Ordering::Release);
+                        }
+                        _ => {
+                            if a == Act::Frame {
+                                g.run_frame();
+                            } else {
+                                g.step();
+                            }
+                            shown.copy_from_slice(g.frame());
+                        }
+                    }
+                }
+            }
             // minifb limits updates to one per 4 ms; a little more keeps
             // this thread from spinning between emulated frames.
             std::thread::sleep(Duration::from_millis(2));

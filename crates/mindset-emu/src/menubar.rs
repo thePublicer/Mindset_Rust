@@ -27,6 +27,10 @@ pub enum Cmd {
     Screenshot,
     EjectPage,
     Save,
+    /// Open the debug window on this page.
+    Debug(crate::debug::Page),
+    /// Save the machine's memory and state to files.
+    Dump,
     /// Open the settings menu in the window.
     Settings,
     Keys,
@@ -62,6 +66,7 @@ Click in the window: give the mouse to the Mindset
 Ctrl+Shift+G: take it back
 Ctrl+Shift+M or right-click: settings in the window
 Ctrl+Shift+R: reset the machine
+Ctrl+Shift+D: debug window
 
 F11: the Mindset's System Configuration key (Alt+F11: its menu)
 F12: the Mindset's Reset key (Alt+F12: soft reset)";
@@ -287,12 +292,24 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         item("Keyboard Ghost Keys", Cmd::Toggle(Item::Ghosting)).check(!a.no_ghosting),
     ];
 
+    let debug = vec![
+        item("Memory", Cmd::Debug(crate::debug::Page::Memory))
+            .key('d')
+            .enable(runs),
+        item("Graphics", Cmd::Debug(crate::debug::Page::Graphics))
+            .key('g')
+            .enable(runs),
+        Node::Line,
+        item("Save Memory and State to Files", Cmd::Dump).enable(runs),
+    ];
+
     vec![
         ("File", file),
         ("Machine", machine),
         ("View", view),
         ("Sound", sound),
         ("Input", input),
+        ("Debug", debug),
         (
             "Help",
             vec![

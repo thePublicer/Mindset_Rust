@@ -434,6 +434,28 @@ impl Board {
         (self.mem_rd(a) >> ((a & 1) * 8)) as u8
     }
 
+    /// Change a byte, as the processor would. False if it can't be written.
+    pub fn poke(&mut self, a: u32, v: u8) -> bool {
+        let a = a & 0xFFFFF;
+        let sel = if a & 1 == 0 { LO } else { HI };
+        self.mem_wr(a, sel, v as u16 * 0x0101);
+        self.peek(a) == v
+    }
+
+    /// What is at this address.
+    pub fn area(&self, a: u32) -> &'static str {
+        match a >> 16 {
+            _ if a < 0x400 => "interrupt table",
+            _ if a < self.ram_top => "system RAM",
+            _ if (0xBFD74..0xBFD7C).contains(&a) => "GCP mailbox",
+            _ if self.is_vram(a) => "screen memory",
+            0xF if self.has_code(a) => "system ROM",
+            0x8 | 0x9 if self.has_code(a) => "cartridge 1",
+            0xC | 0xD if self.has_code(a) => "cartridge 2",
+            _ => "nothing here",
+        }
+    }
+
     /// Can a program be at this address? Not in the interrupt table, the
     /// screen memory, or where nothing answers.
     pub fn has_code(&self, a: u32) -> bool {

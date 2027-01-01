@@ -64,9 +64,22 @@ pub struct Packet {
     pub kmask: u16,
 }
 
+/// A finished blit, kept for the debugger.
+#[derive(Debug, Clone, Copy)]
+pub struct Blit {
+    pub packet: Packet,
+    pub collided: bool,
+}
+
+/// Blits that [`Gcp::recent`] holds: more than a frame has time for, unless
+/// they are tiny.
+pub const RECENT_BLITS: usize = 512;
+
 #[derive(Default)]
 pub struct Gcp {
     pub log: bool,
+    /// The last blits, oldest first, while somebody wants to see them.
+    pub recent: Option<std::collections::VecDeque<Blit>>,
     pub blits: u64,
     /// The GCP's INTR pin, latched by a command with global-mode bit 0x0002
     /// or by a detected collision, and cleared by any write to port 0x8340.
@@ -165,6 +178,15 @@ impl Gcp {
             }
             ops += self.blit(m, &p);
             self.blits += 1;
+            if let Some(r) = &mut self.recent {
+                if r.len() == RECENT_BLITS {
+                    r.pop_front();
+                }
+                r.push_back(Blit {
+                    packet: p,
+                    collided: self.collided,
+                });
+            }
             if self.log && p.mode & 0x0080 != 0 {
                 eprintln!(
                     "GCP: collision {}",

@@ -72,7 +72,7 @@ ROMs are not included (see `roms/README.md`).
 ./target/release/mindset --bios boot.rom --floppy-a dos.imd --scale 2
 ```
 
-On macOS and Windows the menu bar (File, Machine, View, Sound, Input) changes disks, ROMs,
+On macOS and Windows the menu bar (File, Machine, View, Sound, Input, Debug) changes disks, ROMs,
 cartridges and every setting, with the system's own file dialogs; it asks before a change that needs
 the Mindset restarted and before it drops unsaved floppy changes. On macOS, Cmd+O and Cmd+Shift+O put
 in floppies A and B, Cmd+E and Cmd+Shift+E eject them, Cmd+P pauses, and Cmd+1, 2 and 4 set the window
@@ -88,6 +88,21 @@ and Esc or the mouse work it; in a file list, a letter jumps to a name and Tab s
 Changed raw floppy images are only written with "Save changes to floppy images" on
 (`--save-disks`); otherwise the menu asks before it drops changes. "Save settings" stores it all,
 so that plain `mindset` starts the same way next time (`--settings <file>` uses another file).
+
+Debugging: Ctrl+Shift+D, the Debug menu, "Debug window" in the settings menu or `--debug` opens a second
+window that shows the machine while it runs. Click the Mindset's window to use the program, and the
+debug window to give it keys. Tab changes between its two pages:
+
+- **Memory**: the registers and the 1 MB that the processor sees, with bytes that change marked in
+  orange. G goes to an address (`B8000`, `1234:0010`, `DS:SI`), 1-8 to the code, data, stack, screen,
+  cartridges and ROM; F finds bytes or, after a `'`, text; Enter changes bytes (not in ROM).
+- **Graphics**: the screen memory as a picture, the display's mode, the palette and the last blits.
+  A click goes to that pixel's byte. G, the arrows, Z/X (row length) and B (bits per pixel) show any
+  other memory as pixels, such as sprites in RAM; O outlines what the blitter drew in the last frame.
+
+Space pauses, N runs one frame and S one instruction; closing the window lets the machine run on.
+W saves a folder with `memory.bin`, `state.txt`, `screen.png` and `graphics.png`;
+`--debug-dump <folder>` does that at the end of a run, headless too.
 
 Headless with a screenshot:
 

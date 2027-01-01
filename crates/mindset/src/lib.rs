@@ -7,6 +7,7 @@ pub mod audio;
 pub mod board;
 pub mod cart;
 pub mod composite;
+pub mod debug;
 pub mod epson;
 pub mod fdc;
 pub mod gcp;

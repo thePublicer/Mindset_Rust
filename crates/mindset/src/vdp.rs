@@ -19,6 +19,49 @@ const SCREEN_DX: [u16; 16] = [
 ];
 const SCREEN_DY: [u16; 16] = [0, 5, 10, 16, 21, 26, 32, 37, 42, 48, 53, 58, 64, 69, 74, 80];
 
+/// Where the picture is in memory, for the debugger.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Display {
+    /// The 32 KB that the display reads, and where in it the picture starts.
+    pub block: u32,
+    pub first: u32,
+    /// Bytes from one row to the next (in IBM modes: of the same field).
+    pub stride: u32,
+    pub rows: u32,
+    pub width: u32,
+    /// Bits per pixel.
+    pub bits: u32,
+    /// Even and odd rows are in separate 8 KB fields.
+    pub ibm: bool,
+    /// The palette entry for each pixel value.
+    pub colors: [u8; 16],
+}
+
+impl Display {
+    /// The address of a byte of the picture. The display wraps in its 32 KB.
+    pub fn address(&self, row: u32, byte: u32) -> u32 {
+        let row = if self.ibm {
+            (row & 1) * 0x2000 + (row >> 1) * self.stride
+        } else {
+            row * self.stride
+        };
+        self.block + ((self.first + row + byte) & 0x7FFF)
+    }
+
+    /// The row and byte in it that show this address, if any do.
+    pub fn locate(&self, a: u32) -> Option<(u32, u32)> {
+        let off = (a.checked_sub(self.block).filter(|o| *o < 0x8000)? + 0x8000 - self.first) & 0x7FFF;
+        let (row, byte) = if self.ibm {
+            let o = off & 0x1FFF;
+            (o / self.stride * 2 + (off >> 13), o % self.stride)
+        } else {
+            (off / self.stride, off % self.stride)
+        };
+        // IBM modes have only two fields of 8 KB.
+        (row < self.rows && (!self.ibm || off < 0x4000)).then_some((row, byte))
+    }
+}
+
 pub struct Vdp {
     pub dispctrl: u16,
     screenpos_hi: u8,
@@ -296,7 +339,8 @@ impl Vdp {
         }
     }
 
-    fn rgb(&self, idx: u8) -> u32 {
+    /// Palette entry as 0x00RRGGBB.
+    pub fn rgb(&self, idx: u8) -> u32 {
         let p = self.palette[idx as usize & 15] as u32;
         let ex = |c: u32| (c << 5) | (c << 2) | (c >> 1);
         let r = ex(p & 7);
@@ -348,6 +392,31 @@ impl Vdp {
                 _ => (0, 5),
             }
         }
+    }
+
+    /// The picture's place in memory and its format; `None` in the modes that
+    /// show black.
+    pub fn display(&self, vram_128k: bool) -> Option<Display> {
+        let (bits, width, used): (u32, u32, &[u8]) = match self.layout(0).1 {
+            0 => (4, 320, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            1 => (2, 320, &[0, 1, 4, 5]),
+            2 => (2, 640, &[0, 4, 8, 12]),
+            3 => (1, 320, &[0, 1]),
+            4 => (1, 640, &[0, 4]),
+            _ => return None,
+        };
+        let mut colors = [0; 16];
+        colors[..used.len()].copy_from_slice(used);
+        Some(Display {
+            block: 0xA0000 + 2 * self.scan_word(vram_128k, 0) as u32,
+            first: if self.bank_sel() { 16000 } else { 0 },
+            stride: width * bits / 8,
+            rows: if self.interleave() && !self.ibm_mode() { 400 } else { 200 },
+            width,
+            bits,
+            ibm: self.ibm_mode(),
+            colors,
+        })
     }
 
     /// Frame-buffer words the display read processor fetches for one
@@ -460,6 +529,49 @@ impl Vdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `display` finds every pixel that `render_line` draws.
+    #[test]
+    fn display_matches_the_picture() {
+        let vram: Vec<u8> = (0..128 * 1024u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 21) as u8)
+            .collect();
+        let mut shown = 0;
+        for mode in 0..128u16 {
+            for (big, genlock) in [(false, 0), (true, 0), (true, 1 << 11)] {
+                let mut v = Vdp::new();
+                v.dispctrl = mode << 8; // bits 8-14: everything about the format
+                v.genlock_ctrl = genlock;
+                v.palette = std::array::from_fn(|i| i as u16 * 19);
+                // Both fields, for the interlaced modes.
+                for _ in 0..2 * V_TOTAL {
+                    v.end_line(&vram, big);
+                }
+                let Some(d) = v.display(big) else { continue };
+                shown += 1;
+                for y in 0..400 {
+                    let row = y * d.rows / 400;
+                    for x in 0..640 {
+                        let px = x * d.width / 640;
+                        let a = d.address(row, px * d.bits / 8);
+                        let shift = 8 - d.bits - px * d.bits % 8;
+                        let p = vram[(a & 0x1FFFF) as usize] >> shift & ((1 << d.bits) - 1);
+                        assert_eq!(
+                            v.frame[y as usize * H_VIS + x as usize],
+                            v.rgb(d.colors[p as usize]),
+                            "mode {mode:02X}, {x},{y}"
+                        );
+                        // In 400-line modes the 32 KB can hold less than the
+                        // picture, so an address can be on two rows.
+                        if x == 0 && d.rows == 200 {
+                            assert_eq!(d.locate(a), Some((row, 0)), "mode {mode:02X}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shown > 100, "{shown}");
+    }
 
     #[test]
     fn palette_write_autoincrements() {

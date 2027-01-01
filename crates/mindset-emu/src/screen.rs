@@ -152,7 +152,9 @@ mod imp {
                 self.frame = Rect::default();
                 self.shown.clear();
             }
-            let frame: Rect = msg_send![view, bounds];
+            // Not the view's bounds: minifb's content view goes up under the
+            // title bar, which hid the picture's top lines.
+            let frame: Rect = msg_send![win, contentLayoutRect];
             let same = self.shown == picture;
             if same && frame == self.frame {
                 return Ok(());

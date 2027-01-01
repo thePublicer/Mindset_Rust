@@ -122,6 +122,58 @@ mod imp {
             active.as_bool()
         }
     }
+
+    /// Whether this window has the keyboard.
+    pub fn has_keys(win: &mut minifb::Window) -> bool {
+        use objc2::runtime::{AnyObject, Bool};
+        let w: *mut AnyObject = win.get_window_handle().cast();
+        // SAFETY: minifb's handle is its live NSWindow (or null, which
+        // answers 0).
+        let key: Bool = unsafe { objc2::msg_send![w, isKeyWindow] };
+        key.as_bool() && focused(win)
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    /// CGPoint for AppKit's methods.
+    #[repr(C)]
+    struct NSPoint(CGPoint);
+    // SAFETY: the layout of CGPoint: two doubles.
+    unsafe impl objc2::Encode for NSPoint {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "CGPoint",
+            &[objc2::Encoding::Double, objc2::Encoding::Double],
+        );
+    }
+
+    /// Whether the pointer is on this window and nothing covers it there.
+    pub fn over(win: &mut minifb::Window) -> bool {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        let (Some(event), Some(window)) = (AnyClass::get(c"NSEvent"), AnyClass::get(c"NSWindow"))
+        else {
+            return true;
+        };
+        let w: *mut AnyObject = win.get_window_handle().cast();
+        // SAFETY: documented AppKit calls on the main thread, with minifb's
+        // live NSWindow.
+        unsafe {
+            let p: NSPoint = msg_send![event, mouseLocation];
+            let top: isize =
+                msg_send![window, windowNumberAtPoint: p, belowWindowWithWindowNumber: 0isize];
+            let n: isize = msg_send![w, windowNumber];
+            top == n
+        }
+    }
+
+    /// Take a window off the screen for good.
+    pub fn hide(win: &mut minifb::Window) {
+        use objc2::runtime::AnyObject;
+        let w: *mut AnyObject = win.get_window_handle().cast();
+        // SAFETY: as above.
+        let _: () = unsafe { objc2::msg_send![w, orderOut: None::<&AnyObject>] };
+    }
 }
 
 #[cfg(windows)]
@@ -252,6 +304,29 @@ pub fn warp(x: f64, y: f64) {
 pub fn focused(win: &mut minifb::Window) -> bool {
     imp::focused(win)
 }
+
+/// Whether keys go to this window, and not to another one of ours.
+pub fn has_keys(win: &mut minifb::Window) -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::has_keys(win);
+    #[cfg(not(target_os = "macos"))]
+    imp::focused(win)
+}
+
+/// Whether a press now is for this window. Only macOS counts presses for all
+/// windows together (see `Presses`).
+pub fn over(win: &mut minifb::Window) -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::over(win);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::hide;
 
 /// Let the system's own Quit command (macOS) end the window loop, so that
 /// disks and settings are saved.

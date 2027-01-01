@@ -23,6 +23,8 @@ pub enum Action {
     Screenshot,
     /// Push the page out of the printer.
     EjectPage,
+    /// Open the debug window.
+    Debug,
     Save,
     Quit,
 }
@@ -97,6 +99,7 @@ pub enum Item {
     HdRam,
     Printer,
     EjectPage,
+    Debug,
     Cable,
     TcpPort,
     Baud,
@@ -332,6 +335,7 @@ impl Menu {
                         Item::Open(Page::Machine),
                     ),
                     row("Take a screenshot", String::new(), Item::Screenshot),
+                    row("Debug window", String::new(), Item::Debug),
                     row("Reset the machine", String::new(), Item::Reset),
                     row("Save settings", String::new(), Item::Save),
                     row("Quit", String::new(), Item::Quit),
@@ -518,7 +522,7 @@ impl Menu {
             }
         };
         if self.waiting && self.page == Page::Main {
-            v.retain(|r| !matches!(r.item, Item::Resume | Item::Reset | Item::Screenshot));
+            v.retain(|r| !matches!(r.item, Item::Resume | Item::Reset | Item::Screenshot | Item::Debug));
             v.insert(
                 0,
                 row(
@@ -631,6 +635,7 @@ impl Menu {
             }
             Item::Screenshot => return Action::Screenshot,
             Item::EjectPage => return Action::EjectPage,
+            Item::Debug => return Action::Debug,
             Item::Reset => return Action::Reset,
             Item::Save => return Action::Save,
             Item::Quit => return Action::Quit,
@@ -1114,14 +1119,18 @@ fn fill(px: &mut [u32], x: usize, y: usize, w: usize, h: usize, c: u32) {
     }
 }
 
+/// A character's five columns, bit 0 at the top.
+pub fn glyph(ch: char) -> &'static [u8; 5] {
+    &FONT[(ch as usize)
+        .checked_sub(0x20)
+        .filter(|i| *i < FONT.len())
+        .unwrap_or('?' as usize - 0x20)]
+}
+
 /// Draw `s` with the 5x7 font at double size (12 pixels per character).
 fn text(px: &mut [u32], x: usize, y: usize, s: &str, c: u32) {
     for (n, ch) in s.chars().enumerate() {
-        let glyph = FONT[(ch as usize)
-            .checked_sub(0x20)
-            .filter(|i| *i < FONT.len())
-            .unwrap_or('?' as usize - 0x20)];
-        for (col, bits) in glyph.iter().enumerate() {
+        for (col, bits) in glyph(ch).iter().enumerate() {
             for row in (0..8).filter(|r| bits >> r & 1 != 0) {
                 let gx = x + n * CHAR_W + col * 2;
                 if gx + 2 <= H_VIS {
@@ -1135,7 +1144,7 @@ fn text(px: &mut [u32], x: usize, y: usize, s: &str, c: u32) {
 /// 5x7 font for 0x20-0x7E: five columns each, bit 0 at the top (bit 7 is
 /// the descender row).
 #[rustfmt::skip]
-const FONT: [[u8; 5]; 95] = [
+static FONT: [[u8; 5]; 95] = [
     [0x00,0x00,0x00,0x00,0x00], [0x00,0x00,0x5F,0x00,0x00], [0x00,0x07,0x00,0x07,0x00], [0x14,0x7F,0x14,0x7F,0x14],
     [0x24,0x2A,0x7F,0x2A,0x12], [0x23,0x13,0x08,0x64,0x62], [0x36,0x49,0x56,0x20,0x50], [0x00,0x04,0x03,0x00,0x00],
     [0x00,0x1C,0x22,0x41,0x00], [0x00,0x41,0x22,0x1C,0x00], [0x2A,0x1C,0x7F,0x1C,0x2A], [0x08,0x08,0x3E,0x08,0x08],
