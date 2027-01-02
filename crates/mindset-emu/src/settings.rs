@@ -104,6 +104,7 @@ pub fn machine_options(a: &Args) -> Vec<String> {
         ("--rom-dir", &a.rom_dir),
         ("--nvram", &a.nvram),
         ("--hd", &a.hd),
+        ("--cf", &a.cf),
         ("--cart1", &a.cart[0].rom),
         ("--cart2", &a.cart[1].rom),
     ] {
@@ -146,6 +147,12 @@ pub fn machine_options(a: &Args) -> Vec<String> {
     }
     if let Some(t) = a.hd_type {
         v.push(format!("--hd-type {t}"));
+    }
+    if a.cf.is_some() {
+        v.push(format!("--cf-slot {}", a.cf_slot));
+        if let Some((c, h, s)) = a.cf_chs {
+            v.push(format!("--cf-chs {c},{h},{s}"));
+        }
     }
     for (on, opt) in [
         (a.stereo, "--stereo"),
@@ -219,6 +226,7 @@ mod tests {
         let line = "--bios /r/boot rom.rom --mindset2 --ram 384 --stereo --nvram /n \
                     --cart1-lo /a,/b --cart1-hi /c,/d --cart2-nvram-file /v \
                     --floppy-a /f/my disk.imd --save-disks --hd /h.hdv --hd-type 2 --hd-ram \
+                    --cf /my card.img --cf-slot 5 --cf-chs 612,4,17 \
                     --hd-readonly --printer /p/my pages --rs232 loopback --rs232-baud 1200 --genlock /g.png \
                     --composite --scale 2 --volume 40 --beeper-hz 1800 --mouse-port a \
                     --no-ghosting --mute";

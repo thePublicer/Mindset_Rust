@@ -92,6 +92,11 @@ Machine:
                         D: beside --hd (same drive type), else C: (type 0 unless
                         --hd-type). 10 MB for types 0-1, 16 MB for 2-3. The M1001
                         needs the Hard Disk BIOS cart, as for --hd
+  --cf <img>            CompactFlash module (XT-CF registers, module ID 1Dh) for the
+                        XTIDE Universal BIOS cart; raw image, written back on
+                        exit if changed
+  --cf-slot <0-5>       Rear slot of that module (default 4)
+  --cf-chs <c,h,s>      Geometry that the card reports (default n,16,63)
   --rs232 <link>        Fit the Slot 1 RS-232 module (INS8250 UART) with: none
                         (nothing plugged in), loopback (TXD->RXD, RTS->CTS,
                         DTR->DSR plug) or tcp:<port> (server on 127.0.0.1)
@@ -192,6 +197,9 @@ struct Args {
     hd_readonly: bool,
     hd_ram: bool,
     hd_type: Option<u8>,
+    cf: Option<PathBuf>,
+    cf_slot: u8,
+    cf_chs: Option<(u16, u8, u8)>,
     rs232: Option<String>,
     printer: Option<PathBuf>,
     rtc: Option<String>,
@@ -268,6 +276,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         hd_readonly: false,
         hd_ram: false,
         hd_type: None,
+        cf: None,
+        cf_slot: 4,
+        cf_chs: None,
         rs232: None,
         printer: None,
         rtc: None,
@@ -338,6 +349,22 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--floppy-b" => a.floppy[1] = Some(val("--floppy-b")?.into()),
             "--save-disks" => a.save_disks = true,
             "--hd" => a.hd = Some(val("--hd")?.into()),
+            "--cf" => a.cf = Some(val("--cf")?.into()),
+            "--cf-slot" => {
+                a.cf_slot = val("--cf-slot")?
+                    .parse()
+                    .ok()
+                    .filter(|s| *s < 6)
+                    .ok_or("--cf-slot: expected 0-5")?
+            }
+            "--cf-chs" => {
+                let v = val("--cf-chs")?;
+                let p: Vec<u16> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                a.cf_chs = match p[..] {
+                    [c, h @ 1..=16, s @ 1..=63] if c > 0 => Some((c, h as u8, s as u8)),
+                    _ => return Err("--cf-chs: expected cylinders,heads,sectors".into()),
+                }
+            }
             "--hd-readonly" => a.hd_readonly = true,
             "--hd-ram" => a.hd_ram = true,
             "--hd-type" => {
@@ -570,6 +597,7 @@ fn blank(args: &Args) -> Args {
         floppy: [None, None],
         hd: None,
         hd_ram: false,
+        cf: None,
         ..args.clone()
     }
 }
@@ -706,6 +734,29 @@ fn build(args: &Args) -> Result<Machine, String> {
             eprintln!("--hd-ram: the M1001 needs the Hard Disk BIOS cart to see it");
         }
     }
+    if let Some(p) = &args.cf {
+        let d = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if d.len() < 512 || d.len() % 512 != 0 {
+            return Err(format!("{}: not a raw disk image", p.display()));
+        }
+        let taken = [
+            args.stereo,
+            args.rs232.is_some(),
+            args.hd.is_some() || args.hd_ram,
+            args.printer.is_some(),
+        ];
+        if taken.get(args.cf_slot as usize) == Some(&true) {
+            return Err(format!("--cf-slot {}: the slot has another module", args.cf_slot));
+        }
+        let ide = &mut m.board.ide;
+        ide.slot = args.cf_slot;
+        ide.chs = args
+            .cf_chs
+            .unwrap_or_else(|| mindset::ide::default_chs((d.len() / 512) as u32));
+        eprintln!("CompactFlash: {} (slot {}, {:?})", p.display(), ide.slot, ide.chs);
+        ide.disk = Some(mindset::sasi::HardDisk::new(d, false));
+        ide.reset(0);
+    }
     if args.rs232.is_some() {
         m.board.rs232.enabled = true;
         serial::plug(&mut m.board.rs232, args)?;
@@ -764,6 +815,13 @@ fn save_machine(args: &Args, m: &mut Machine) -> Result<(), String> {
         if hd.dirty {
             states::write_image(p, &hd.data)?;
             hd.dirty = false;
+            eprintln!("wrote {}", p.display());
+        }
+    }
+    if let (Some(p), Some(d)) = (&args.cf, &mut m.board.ide.disk) {
+        if d.dirty {
+            states::write_image(p, &d.data)?;
+            d.dirty = false;
             eprintln!("wrote {}", p.display());
         }
     }

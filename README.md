@@ -23,6 +23,7 @@ follows MAME's `mindset.cpp`.
 | Joystick | Working | Verified in Vyper (left/right turn the ship the right way, up/down pitch, fire); host gamepads (macOS: Apple GameController, play-tested with a Switch Pro Controller; elsewhere gilrs): D-pad, left stick, A/X = B1, B/Y = B2, all pads merged; `--pad-log` prints changes |
 | Audio | Working | Multiplying DACs + RTL filter chain (boxcar, 6th-order Butterworth, DC blocker), live output via cpal, `--wav` capture, `--midi` note capture, Stereo Sound Module (`--stereo`: second CSP on the right channel, verified through the BIOS sound calls) |
 | SASI hard disk | Working | Slot 2 Xebec-style controller, raw `.hdv/.img`, type from size; boots MS-DOS 2.11 from `C:` with the Hard Disk BIOS v1.02 cart, writes persist; Mindset II BIOS detects it; `--hd-ram` adds a formatted RAM disk (`D:` beside `--hd`, else `C:`) |
+| CompactFlash | Working | A module that no real Mindset has: XT-CF registers in any free slot (`--cf`), for the XTIDE Universal BIOS cartridge; boots MS-DOS 2.11 from `C:` on both BIOSes, writes persist |
 | RS-232 | Working | Slot 1 INS8250 module (`--rs232`): BIOS detects it, DOS `AUX` sends and receives over a TCP bridge or a loopback plug |
 | Printer | Working | Slot 3 parallel module with an Epson-style dot-matrix printer (`--printer`): every page becomes a PNG; verified with DOS `PRN`, Print Screen, programs that write to the PC's printer ports, and GEM Paint |
 
@@ -171,6 +172,17 @@ boots it there, with only the first 10 MB reachable. A blank
 type 0 (the default on its own) and 16 MB with types 2 and 3; beside `--hd` it uses that
 disk's type. The M1001 needs the Hard Disk BIOS cart for it too. With a SASI disk fitted,
 DOS's NV-RAMDISK moves to the next drive letter.
+
+CompactFlash: `--cf card.img` fits a module with XT-CF registers (module ID `1Dh`), for the Mindset version
+of XTIDE Universal BIOS as a cartridge. Nobody has built such a module yet:
+
+```bash
+./target/release/mindset --bios boot.rom --cart1 xub_mindset.bin --cf card.img
+```
+
+`--cf-slot 0-5` picks the rear slot (default 4) and `--cf-chs c,h,s` the geometry that the card reports
+(default 16 heads, 63 sectors). The boot sectors of the image must be made for that geometry. The image
+is written back on exit if it changed. The settings menu has no entry for the card, but keeps the options.
 
 RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),
 so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);

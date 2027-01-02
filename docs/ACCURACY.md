@@ -903,3 +903,13 @@ Checked on BIOS 1.07 and 2.10, which gave the same pictures dot for dot: DOS `PR
 `INT EEh` function `23h`, a program that writes to `3BCh`-`3BEh`, and GEM Paint with the Epson driver of
 Tandy's GEM 1.2. The boot without `--printer` has the same instruction count as before. Nothing was
 compared with a real Mindset or a real printout.
+
+## CompactFlash module
+
+Neither the RTL nor any real Mindset has this module (`crates/mindset/src/ide.rs`): it was made up to
+run XTIDE Universal BIOS. Its registers are those of the XT-CF cards for the PC, which fit a slot with even
+ports only: ATA registers 0-7 at base + `00h`-`0Eh`, device control and alternate status at base + `1Ch`.
+In module-ID mode it returns `9Dh` (ID `1Dh`, picked because no known module has it) and ignores writes.
+It has 8-bit PIO only, no interrupt and no DMA. The card is busy for 200 us before each block of data,
+which is a guess, so it says nothing about the speed of a real one. A transfer that would go past the end
+of the card fails at once, before any data. Without `--cf` nothing changes (same instruction counts).

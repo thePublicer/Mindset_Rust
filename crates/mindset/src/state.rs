@@ -11,10 +11,10 @@ use state::{hash, Io, State};
 use crate::Machine;
 
 /// Changes when a state means something else though its fields are the same.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// What must be the same in both machines, with the words for it.
-const HARDWARE: [&str; 10] = [
+const HARDWARE: [&str; 11] = [
     "system ROM",
     "amount of memory",
     "amount of video memory",
@@ -25,9 +25,10 @@ const HARDWARE: [&str; 10] = [
     "cartridge 2",
     "hard disk C:",
     "hard disk D:",
+    "CompactFlash module",
 ];
 
-fn hardware(m: &Machine) -> [u64; 10] {
+fn hardware(m: &Machine) -> [u64; 11] {
     let b = &m.board;
     let roms = [&b.bios[..], &b.sys.rom, &b.snd.rom, &b.kbd.rom];
     let roms: Vec<u8> = roms.iter().flat_map(|r| hash(r).to_le_bytes()).collect();
@@ -52,6 +53,11 @@ fn hardware(m: &Machine) -> [u64; 10] {
         cart(1),
         disk(0),
         disk(1),
+        b.ide.disk.as_ref().map_or(0, |d| {
+            let (c, h, s) = b.ide.chs;
+            let chs = (c as u64) << 16 | (h as u64) << 8 | s as u64;
+            hash(&(d.data.len() as u64).to_le_bytes()) ^ chs << 8 | 8 | b.ide.slot as u64
+        }),
     ]
 }
 
@@ -73,7 +79,7 @@ impl Machine {
         if version != VERSION {
             return Err("the state was saved by another version of the emulator".into());
         }
-        let mut theirs = [0u64; 10];
+        let mut theirs = [0u64; 11];
         theirs.state(&mut io);
         if io.failed() {
             return Err("the state is cut short".into());

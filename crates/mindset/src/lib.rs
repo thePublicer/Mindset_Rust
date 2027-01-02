@@ -11,6 +11,7 @@ pub mod debug;
 pub mod epson;
 pub mod fdc;
 pub mod gcp;
+pub mod ide;
 pub mod iotrap;
 pub mod keyboard;
 pub mod machine;

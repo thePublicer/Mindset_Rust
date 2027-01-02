@@ -10,6 +10,7 @@ use crate::audio::Audio;
 use crate::cart::Cart;
 use crate::fdc::Fdc;
 use crate::gcp::{Gcp, GcpMem};
+use crate::ide::Ide;
 use crate::iotrap::IoTrap;
 use crate::keyboard::KeyMatrix;
 use crate::printer::Printer;
@@ -67,6 +68,8 @@ pub struct Board {
     pub carts: [Cart; 2],
     /// Slot 2 SASI hard disk module (fitted when a disk is mounted).
     pub sasi: Sasi,
+    /// CompactFlash module in any free slot (fitted when a card is in).
+    pub ide: Ide,
     /// Slot 1 RS-232 module (fitted when `rs232.enabled`).
     pub rs232: Rs232,
     /// Slot 3 printer module (fitted when `printer.enabled`).
@@ -150,6 +153,7 @@ impl Board {
             bios: vec![0xFF; 64 * 1024],
             carts: [Cart::new(0x10000), Cart::new(0x8000)],
             sasi: Sasi::new(),
+            ide: Ide::new(),
             rs232: Rs232::default(),
             printer: Printer::default(),
             vdp: Vdp::new(),
@@ -200,6 +204,7 @@ impl Board {
         self.nv_restored = false;
         self.audio.reset();
         self.sasi.reset();
+        self.ide.reset(self.now);
         self.rs232.reset(self.now);
         self.printer.reset();
         self.sys_t = self.now;
@@ -557,6 +562,13 @@ impl Board {
                 self.iotrap.access(false, a15, 0);
                 0
             }
+            p if self.ide.at(p) => {
+                if lo {
+                    self.ide.read(self.now, p, self.module_id_mode()) as u16
+                } else {
+                    0 // the module has no A0 and no upper data lines
+                }
+            }
             0x8040 | 0x8041 => self.iotrap.dma_read(),
             0x8048 | 0x8049 => {
                 self.iotrap.irq_clear();
@@ -624,6 +636,12 @@ impl Board {
             0x0000..=0x7FFF => {
                 let a15 = (port & 0x7FFE) | (sel == HI) as u16;
                 self.iotrap.access(true, a15, d);
+            }
+            p if self.ide.at(p) => {
+                if lo {
+                    let id = self.module_id_mode();
+                    self.ide.write(self.now, p, b, id);
+                }
             }
             0x8044 | 0x8045 => self.iotrap.enable(),
             0x8050 if lo => self.fdc.ctrl_write(b, self.now),
@@ -920,7 +938,7 @@ impl Pins for DacPins {
 // What `state.rs` checks (the kind of machine, its ROMs), the host's clock
 // and logging are left as they are.
 state::state!(Board {
-    ram, vram, carts, sasi, rs232, printer, vdp, gcp, iotrap, fdc, sys, snd,
+    ram, vram, carts, sasi, ide, rs232, printer, vdp, gcp, iotrap, fdc, sys, snd,
     stereo, kbd, sys_t, snd_t, stereo_t, kbd_t, keys, held_motion, sys_nvram,
     nv_restored, audio, now, next_line, gcp_done_at, gcp_fb, gcp_fb_waits,
     gcp_started_at, hold, held, rp_acc, rp_cpu_clocks, rp_gcp_clocks,

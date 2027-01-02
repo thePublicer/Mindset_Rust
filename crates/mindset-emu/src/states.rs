@@ -24,6 +24,7 @@ pub struct Saved {
     pub label: String,
     floppy: [Option<PathBuf>; 2],
     hd: Option<PathBuf>,
+    cf: Option<PathBuf>,
     data: Vec<u8>,
 }
 
@@ -56,6 +57,7 @@ pub fn take(m: &mut Machine, args: &Args) -> Saved {
         &c[0].rom,
         &c[1].rom,
         &args.hd,
+        &args.cf,
         &args.floppy[1],
     ];
     let what = what.into_iter().flatten().next();
@@ -67,6 +69,7 @@ pub fn take(m: &mut Machine, args: &Args) -> Saved {
         },
         floppy: [0, 1].map(|i| args.floppy[i].as_deref().map(absolute)),
         hd: args.hd.as_deref().map(absolute),
+        cf: args.cf.as_deref().map(absolute),
         data: m.save_state(),
     }
 }
@@ -77,6 +80,7 @@ fn header(f: &mut impl BufRead) -> Result<Saved, String> {
         label: String::new(),
         floppy: [None, None],
         hd: None,
+        cf: None,
         data: Vec::new(),
     };
     for n in 0..16 {
@@ -95,6 +99,7 @@ fn header(f: &mut impl BufRead) -> Result<Saved, String> {
             Some(("floppy-a", v)) => s.floppy[0] = Some(v.into()),
             Some(("floppy-b", v)) => s.floppy[1] = Some(v.into()),
             Some(("hd", v)) => s.hd = Some(v.into()),
+            Some(("cf", v)) => s.cf = Some(v.into()),
             None if line.is_empty() => return Ok(s),
             _ => break,
         }
@@ -117,6 +122,7 @@ impl Saved {
                 ("floppy-a", &self.floppy[0]),
                 ("floppy-b", &self.floppy[1]),
                 ("hd", &self.hd),
+                ("cf", &self.cf),
             ] {
                 if let Some(p) = p {
                     writeln!(f, "{k} {}", p.display())?;
@@ -146,12 +152,17 @@ impl Saved {
 
     /// Put the machine in this state. Returns the one it was in, to undo it.
     pub fn load(&self, m: &mut Machine, args: &mut Args) -> Result<Saved, String> {
-        if let (Some(a), Some(b)) = (&self.hd, &args.hd) {
-            if a.file_name() != b.file_name() {
-                return Err(format!(
-                    "The state is from a machine with the hard disk {}.",
-                    name(a)
-                ));
+        for (what, a, b) in [
+            ("hard disk", &self.hd, &args.hd),
+            ("CompactFlash card", &self.cf, &args.cf),
+        ] {
+            if let (Some(a), Some(b)) = (a, b) {
+                if a.file_name() != b.file_name() {
+                    return Err(format!(
+                        "The state is from a machine with the {what} {}.",
+                        name(a)
+                    ));
+                }
             }
         }
         // What has been done so far is not lost with the machine.
@@ -169,7 +180,8 @@ impl Saved {
         for d in m.board.fdc.drives.iter_mut().flatten() {
             d.dirty = false;
         }
-        for d in m.board.sasi.disks.iter_mut().flatten() {
+        let b = &mut m.board;
+        for d in b.sasi.disks.iter_mut().chain([&mut b.ide.disk]).flatten() {
             d.dirty = false;
         }
         for c in &mut m.board.carts {
@@ -177,7 +189,8 @@ impl Saved {
         }
         args.floppy = self.floppy.clone();
         let nvram = args.cart.iter().map(|c| &c.nvram_file);
-        protect(args.floppy.iter().chain([&args.hd]).chain(nvram).flatten());
+        let disks = [&args.hd, &args.cf];
+        protect(args.floppy.iter().chain(disks).chain(nvram).flatten());
         Ok(before)
     }
 
@@ -229,6 +242,7 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("boot.rom"), vec![0u8; 38 * 1024]).unwrap();
         std::fs::write(dir.join("c.hdv"), vec![0u8; 306 * 4 * 17 * 512]).unwrap();
+        std::fs::write(dir.join("card.img"), vec![0u8; 1008 * 512]).unwrap();
         for (n, b) in [("a.img", 1u8), ("b.img", 2)] {
             std::fs::write(dir.join(n), vec![b; 368_640]).unwrap();
         }
@@ -238,6 +252,8 @@ mod tests {
             p("boot.rom"),
             "--hd".into(),
             p("c.hdv"),
+            "--cf".into(),
+            p("card.img"),
             "--floppy-a".into(),
             p("a.img"),
             "--cart2-nvram-file".into(),
@@ -257,6 +273,11 @@ mod tests {
         let byte = |n: &str| std::fs::read(dir.join(n)).unwrap()[7];
         let c_writes = |m: &mut Machine, v: u8| {
             let d = m.board.sasi.disks[0].as_mut().unwrap();
+            d.data[7] = v;
+            d.dirty = true;
+        };
+        let cf_writes = |m: &mut Machine, v: u8| {
+            let d = m.board.ide.disk.as_mut().unwrap();
             d.data[7] = v;
             d.dirty = true;
         };
@@ -301,11 +322,26 @@ mod tests {
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(std::fs::read(&b[0]).unwrap()[7], 0x22);
 
+        // The same for the CompactFlash card, which was empty in the state.
+        cf_writes(&mut m, 0x41);
+        s.load(&mut m, &mut args).unwrap();
+        assert_eq!(m.board.ide.disk.as_ref().unwrap().data[7], 0);
+        crate::save_machine(&args, &mut m).unwrap();
+        assert_eq!(byte("card.img"), 0x41);
+        cf_writes(&mut m, 0x42);
+        crate::save_machine(&args, &mut m).unwrap();
+        assert_eq!(byte("card.img"), 0x42);
+        let kept = |p: &PathBuf| name(p).starts_with("card.img") && std::fs::read(p).unwrap()[7] == 0x41;
+        assert!(baks().iter().any(kept));
+
         undo.undo(&mut m, &mut args).unwrap();
         assert_eq!(m.board.ram[5], 0x12);
         assert_eq!(args.floppy[0], Some(dir.join("b.img")));
 
-        // Another hard disk, or no state at all: refused.
+        // Another card or hard disk, or no state at all: refused.
+        let card = args.cf.replace(dir.join("other.img"));
+        assert!(s.load(&mut m, &mut args).is_err());
+        args.cf = card;
         args.hd = Some(dir.join("other.hdv"));
         assert!(s.load(&mut m, &mut args).is_err());
         assert!(Saved::read(&dir.join("a.img")).is_err());
