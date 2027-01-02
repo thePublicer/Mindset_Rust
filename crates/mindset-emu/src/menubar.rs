@@ -31,6 +31,10 @@ pub enum Cmd {
     Debug(crate::debug::Page),
     /// Save the machine's memory and state to files.
     Dump,
+    SaveState(usize),
+    LoadState(usize),
+    UndoLoad,
+    Record,
     /// Open the settings menu in the window.
     Settings,
     Keys,
@@ -67,6 +71,8 @@ Ctrl+Shift+G: take it back
 Ctrl+Shift+M or right-click: settings in the window
 Ctrl+Shift+R: reset the machine
 Ctrl+Shift+D: debug window
+Ctrl+Shift+S: save the state in slot 1 (Ctrl+Shift+L: load it)
+Ctrl+Shift+V: start or stop a video
 
 F11: the Mindset's System Configuration key (Alt+F11: its menu)
 F12: the Mindset's Reset key (Alt+F12: soft reset)";
@@ -128,6 +134,16 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         item("Take a Screenshot", Cmd::Screenshot)
             .key('S')
             .enable(runs),
+        item(
+            if menu.recording {
+                "Stop the Video"
+            } else {
+                "Record a Video"
+            },
+            Cmd::Record,
+        )
+        .check(menu.recording)
+        .enable(runs),
         item("Eject the Printed Page", Cmd::EjectPage).enable(runs && menu.prints()),
         Node::Line,
         item("Save Settings", Cmd::Save).key('s'),
@@ -222,6 +238,23 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         cart(1),
     ];
 
+    let slots = |load: bool| {
+        let slot = |(i, held): (usize, &Option<String>)| {
+            let label = format!("{}: {}", i + 1, held.as_deref().unwrap_or("empty"));
+            if load {
+                item(label, Cmd::LoadState(i)).enable(runs && held.is_some())
+            } else {
+                item(label, Cmd::SaveState(i)).enable(runs)
+            }
+        };
+        menu.slots.iter().enumerate().map(slot).collect()
+    };
+    let state = vec![
+        Node::Sub("Save State".into(), slots(false)),
+        Node::Sub("Load State".into(), slots(true)),
+        item("Undo Load State", Cmd::UndoLoad).enable(runs && menu.can_undo),
+    ];
+
     let view = vec![
         item("Actual Size", Cmd::Scale(1))
             .key('1')
@@ -306,6 +339,7 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
     vec![
         ("File", file),
         ("Machine", machine),
+        ("State", state),
         ("View", view),
         ("Sound", sound),
         ("Input", input),

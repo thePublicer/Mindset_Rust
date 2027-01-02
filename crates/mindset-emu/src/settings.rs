@@ -56,6 +56,18 @@ pub fn picture_dir() -> PathBuf {
     d
 }
 
+/// Where videos go: as `start_dir`, but Movies (Videos) instead of home.
+pub fn movie_dir() -> PathBuf {
+    let d = start_dir();
+    if Some(&d) == home().as_ref() {
+        let movies = ["Movies", "Videos"].map(|n| d.join(n));
+        if let Some(m) = movies.into_iter().find(|m| m.is_dir()) {
+            return m;
+        }
+    }
+    d
+}
+
 /// Where printed pages go when the menu fits the printer.
 pub fn print_dir() -> PathBuf {
     picture_dir().join("Mindset Prints")

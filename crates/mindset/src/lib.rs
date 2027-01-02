@@ -19,6 +19,7 @@ pub mod printer;
 pub mod roms;
 pub mod rs232;
 pub mod sasi;
+pub mod state;
 pub mod timing;
 pub mod vdp;
 pub mod watch;

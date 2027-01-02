@@ -360,6 +360,13 @@ impl Typer {
     }
 }
 
+// Which port the mouse is in and the ghosting are settings.
+state::state!(KeyMatrix {
+    rows, mouse_x, mouse_y, mouse_left, mouse_right, joystick,
+} skip {
+    mouse_on_a, ghosting,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

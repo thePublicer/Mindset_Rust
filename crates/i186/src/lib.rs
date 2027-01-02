@@ -70,3 +70,7 @@ impl I186 {
         cycles
     }
 }
+
+state::state!(I186 {
+    cpu, pcb, clocks,
+});

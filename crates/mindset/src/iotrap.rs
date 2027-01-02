@@ -84,6 +84,10 @@ impl IoTrap {
     }
 }
 
+state::state!(IoTrap {
+    enabled, data, pos, len, drq, int, read, nmi,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,8 @@ gamepad = [
 [dependencies]
 mindset = { path = "../mindset" }
 png = "0.17"
+# Save states (png uses it too).
+flate2 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # X11 only on Linux (Wayland sessions run it under XWayland): Wayland
 # offers no pointer warp, and minifb does not expose what pointer

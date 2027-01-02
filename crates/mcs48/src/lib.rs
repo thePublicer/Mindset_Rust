@@ -850,6 +850,15 @@ impl Mcs48 {
     }
 }
 
+state::state!(Mcs48 {
+    upi41, ram, pc, a, cy, ac, f0, bs, sp, f1, a11, p1, p2, bus, timer,
+    prescaler, timer_en, counter_en, t1_prev, timer_flag, timer_overflow,
+    xirq_en, tirq_en, in_irq, dbbi, dbbo, sts_hi, ibf, obf, flags_en, dma_en,
+    cycles,
+} skip {
+    rom,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

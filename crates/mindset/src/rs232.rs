@@ -685,6 +685,23 @@ impl Rs232 {
     }
 }
 
+state::state_enum!(Ser { Idle, Start, Data, Parity, Stop });
+state::state!(Wire {
+    rx_frame, rx_bits, rx_next, rx_level, tx_busy, tx_sample, tx_idx,
+    tx_shift,
+} skip {
+    bit,
+});
+// The cable and what waits in it belong to the host.
+state::state!(Rs232 {
+    rbr, thr, dll, dlm, ier, lcr, mcr, scr, dr, oe, pe, fe, bi, thre, temt,
+    thre_pend, dcts, ddsr, teri, ddcd, prev, tx_state, tx_tick, tx_idx,
+    tx_shift, tx_par, tx_line, rx_state, rx_tick, rx_idx, rx_shift, rx_par,
+    rx_prev, next_tick, wire,
+} skip {
+    enabled, link, connected, host_in, host_out,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

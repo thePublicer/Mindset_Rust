@@ -66,7 +66,7 @@ const RECAL_STEPS: u8 = 77;
 const MAX_SECTOR: usize = 8192;
 
 /// One sector of a [`Disk::tracks`] track: its ID field and its data.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Sector {
     pub c: u8,
     pub h: u8,
@@ -77,7 +77,7 @@ pub struct Sector {
 
 /// A mounted disk image, flattened to 512-byte sectors, or (`tracks`) kept
 /// track by track.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Disk {
     pub data: Vec<u8>,
     pub cyls: u8,
@@ -1427,6 +1427,25 @@ impl Fdc {
         self.update_drq();
     }
 }
+
+state::state!(Sector {
+    c, h, r, n, data,
+});
+state::state!(Disk {
+    data, cyls, heads, spt, trk0_spt10, trk40_key, write_protect, dirty, imd,
+    tracks,
+});
+state::state_enum!(St {
+    Idle, CmdArg, IdWait, MotorWait, RdXfer, WrXfer, FmtId, Result,
+});
+state::state!(Fdc {
+    drives, int, intrq, drq, motor, dma_count, non_dma, st, op, mt, args,
+    nargs, argi, res, res_n, res_i, pcn, busy, seek_pend, seek_st0, cur_us,
+    cur_hd, cur_c, cur_h, cur_r, cur_n, eot, sec_len, byte_i, tc_latched,
+    fmt_sc, fmt_fill, fmt_idx, fmt_pos, cur_sec, buf, now, reset_at, seek_at,
+    id_at, byte_ready_at, srt, hut, hlt, head_us, head_until, settle_until,
+    search_from, index_from, speed_at,
+});
 
 #[cfg(test)]
 mod tests {

@@ -255,6 +255,17 @@ impl Audio {
     }
 }
 
+state::state!(Channel {
+    wave, vol, acc, lp, bp, dc,
+});
+// The output rate and the beeper's pitch belong to the host.
+state::state!(Audio {
+    ob, st, stereo_en, dac_writes, tick, frac, sum, n, beeper_on, beeper_ph,
+    beeper_hi,
+} skip {
+    rate, out, beeper_hz,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

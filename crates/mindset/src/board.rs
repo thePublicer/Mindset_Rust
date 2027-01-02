@@ -917,6 +917,18 @@ impl Pins for DacPins {
     }
 }
 
+// What `state.rs` checks (the kind of machine, its ROMs), the host's clock
+// and logging are left as they are.
+state::state!(Board {
+    ram, vram, carts, sasi, rs232, printer, vdp, gcp, iotrap, fdc, sys, snd,
+    stereo, kbd, sys_t, snd_t, stereo_t, kbd_t, keys, held_motion, sys_nvram,
+    nv_restored, audio, now, next_line, gcp_done_at, gcp_fb, gcp_fb_waits,
+    gcp_started_at, hold, held, rp_acc, rp_cpu_clocks, rp_gcp_clocks,
+    new_frame,
+} skip {
+    ram_top, vram_128k, bios_64k, stereo_en, bios, rtc, io_log,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

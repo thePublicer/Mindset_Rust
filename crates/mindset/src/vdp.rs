@@ -526,6 +526,14 @@ impl Vdp {
     }
 }
 
+// How the picture is shown, and what genlock gets, belong to the host.
+state::state!(Vdp {
+    dispctrl, screenpos_hi, intpos_y, intaddr, borderidx, genlock_ctrl,
+    vram_64k_hi, pal_genlock, palette, vcnt, frame, frames, field,
+} skip {
+    ext_video, composite, ntsc,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

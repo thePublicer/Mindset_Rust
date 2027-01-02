@@ -72,7 +72,7 @@ ROMs are not included (see `roms/README.md`).
 ./target/release/mindset --bios boot.rom --floppy-a dos.imd --scale 2
 ```
 
-On macOS and Windows the menu bar (File, Machine, View, Sound, Input, Debug) changes disks, ROMs,
+On macOS and Windows the menu bar (File, Machine, State, View, Sound, Input, Debug) changes disks, ROMs,
 cartridges and every setting, with the system's own file dialogs; it asks before a change that needs
 the Mindset restarted and before it drops unsaved floppy changes. On macOS, Cmd+O and Cmd+Shift+O put
 in floppies A and B, Cmd+E and Cmd+Shift+E eject them, Cmd+P pauses, and Cmd+1, 2 and 4 set the window
@@ -88,6 +88,20 @@ and Esc or the mouse work it; in a file list, a letter jumps to a name and Tab s
 Changed raw floppy images are only written with "Save changes to floppy images" on
 (`--save-disks`); otherwise the menu asks before it drops changes. "Save settings" stores it all,
 so that plain `mindset` starts the same way next time (`--settings <file>` uses another file).
+
+Save states: Ctrl+Shift+S saves the whole machine, with its disks, in slot 1 and Ctrl+Shift+L goes
+back to it. The State menu (or "Save states" in the settings menu) has six slots and *Undo Load
+State*; `--save-state <file>` and `--load-state <file>` do it from the command line. A state loads
+into a machine with the same ROMs, memory, modules and hard disk, and only in a version of the
+emulator with the same devices. Its disks are as old as the state is: a disk file is replaced only
+when a program writes to that disk afterwards, and then the newer file is kept beside it as
+`<name>.<time>.bak`.
+
+Video: Ctrl+Shift+V (or File > Record a Video) starts and stops a recording of the picture and the
+sound, a `.mov` in the Movies or Videos folder (`--video <file.mov>` from the command line, headless
+too). It is H.264 that keeps every pixel's brightness exact and colour at half the resolution: about
+50 MB a minute for a game like Vyper, but up to 2 GB when everything moves, as on the composite
+picture. `ffmpeg -i in.mov -crf 18 out.mp4` makes it small.
 
 Debugging: Ctrl+Shift+D, the Debug menu, "Debug window" in the settings menu or `--debug` opens a second
 window that shows the machine while it runs. Click the Mindset's window to use the program, and the
@@ -207,6 +221,7 @@ the sound.
 |---|---|
 | `crates/i186` | 80186 chip: CPU core + Peripheral Control Block, `Bus` trait |
 | `crates/mcs48` | MCS-48 / UPI-41A microcontroller core |
+| `crates/state` | Save states: reading and writing the devices' fields |
 | `crates/mindset` | Board: memory/I/O decode, cartridges, SASI, VDP, GCP, FDC, I/O trap, keyboard matrix, audio, timebase |
 | `crates/mindset-emu` | `mindset` binary: CLI, headless runner, minifb window, cpal audio, gamepads (GameController / gilrs), WAV writer |
 | `crates/mindset-web`, `web/` | The same machine for a web page |

@@ -146,6 +146,19 @@ pub fn interleave(lo: &[u8], hi: &[u8]) -> Vec<u8> {
     lo.iter().zip(hi).flat_map(|(l, h)| [*l, *h]).collect()
 }
 
+impl state::State for Cart {
+    /// A ROM is not part of the state, only the battery-backed RAM.
+    fn state(&mut self, io: &mut state::Io) {
+        io.tag("Cart nvram dirty");
+        match (self.nvram_en, self.rom_loaded) {
+            (false, _) => {}
+            (true, false) => io.bytes(&mut self.data),
+            (true, true) => io.bytes(&mut self.nv),
+        }
+        state::State::state(&mut self.dirty, io);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

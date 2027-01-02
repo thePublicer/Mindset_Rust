@@ -28,6 +28,9 @@ mod serial;
 mod settings;
 #[cfg(feature = "audio")]
 mod sound;
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+mod states;
+mod video;
 mod videoin;
 mod wav;
 #[cfg(feature = "window")]
@@ -113,6 +116,12 @@ Run mode:
   --beeper-hz <n>       Pitch of the on-board beeper (default 2400; 0 = silent).
                         It sounds only with Beeper On in System Configuration
   --wav <file>          Record the audio output to a 16-bit stereo WAV
+  --video <file.mov>    Record the picture and the sound as a QuickTime movie
+                        (H.264 with exact brightness, PCM sound; Ctrl+Shift+V in
+                        the window). Big when much moves: up to 2 GB a minute
+  --load-state <file>   Go on from a save state (made by the same version, with
+                        the same ROMs, memory, modules and hard disk)
+  --save-state <file>   Save the state at the end
   --midi <file>         Write down the notes that the sound chip plays, as a MIDI
                         file: one channel per voice, noise as a drum
   --composite           Show the composite (TV) output: NTSC colour encoded and
@@ -207,6 +216,9 @@ struct Args {
     settings: PathBuf,
     wav: Option<PathBuf>,
     midi: Option<PathBuf>,
+    video: Option<PathBuf>,
+    load_state: Option<PathBuf>,
+    save_state: Option<PathBuf>,
     trace: bool,
     trace_from: Option<u64>,
     io_log: bool,
@@ -279,6 +291,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         settings: settings::default_path(),
         wav: None,
         midi: None,
+        video: None,
+        load_state: None,
+        save_state: None,
         trace: false,
         trace_from: None,
         io_log: false,
@@ -416,6 +431,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--wav" => a.wav = Some(val("--wav")?.into()),
             "--midi" => a.midi = Some(val("--midi")?.into()),
+            "--video" => a.video = Some(val("--video")?.into()),
+            "--load-state" => a.load_state = Some(val("--load-state")?.into()),
+            "--save-state" => a.save_state = Some(val("--save-state")?.into()),
             "--trace" => a.trace = true,
             "--trace-from" => {
                 a.trace_from = Some(
@@ -733,7 +751,7 @@ fn save_floppy(p: &Path, d: &mut Disk) -> Result<(), String> {
             p.display()
         );
     } else if d.dirty && !d.write_protect {
-        std::fs::write(p, &d.data).map_err(|e| format!("{}: {e}", p.display()))?;
+        states::write_image(p, &d.data)?;
         d.dirty = false;
         eprintln!("wrote {}", p.display());
     }
@@ -744,18 +762,23 @@ fn save_floppy(p: &Path, d: &mut Disk) -> Result<(), String> {
 fn save_machine(args: &Args, m: &mut Machine) -> Result<(), String> {
     if let (Some(p), Some(hd)) = (&args.hd, &mut m.board.sasi.disks[0]) {
         if hd.dirty {
-            std::fs::write(p, &hd.data).map_err(|e| format!("{}: {e}", p.display()))?;
+            states::write_image(p, &hd.data)?;
             hd.dirty = false;
             eprintln!("wrote {}", p.display());
         }
     }
     for (i, ca) in args.cart.iter().enumerate() {
-        if let (Some(p), Some(nv)) = (&ca.nvram_file, m.board.carts[i].nvram()) {
+        let cart = &mut m.board.carts[i];
+        let changed = std::mem::take(&mut cart.dirty);
+        if let (Some(p), Some(nv)) = (&ca.nvram_file, cart.nvram()) {
+            if !changed && p.exists() {
+                continue;
+            }
             // The menu's own NVRAM files live in the settings folder.
             if p.starts_with(settings::dir()) {
                 let _ = std::fs::create_dir_all(settings::dir());
             }
-            std::fs::write(p, nv).map_err(|e| format!("{}: {e}", p.display()))?;
+            states::write_image(p, nv)?;
         }
     }
     if let Some(p) = &args.nvram {
@@ -857,7 +880,8 @@ fn run() -> Result<(), String> {
     let host_rate = sound.as_ref().map(|s| s.rate);
     #[cfg(not(feature = "audio"))]
     let host_rate: Option<u32> = None;
-    let rate = host_rate.unwrap_or(if args.wav.is_some() { 48_000 } else { 0 });
+    let recording = args.wav.is_some() || args.video.is_some();
+    let rate = host_rate.unwrap_or(if recording { 48_000 } else { 0 });
     m.board.audio.set_rate(rate);
     let mut wav = match &args.wav {
         Some(p) => {
@@ -866,6 +890,16 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    let video = match &args.video {
+        Some(p) => Some(video::Video::start(p, rate)?),
+        None => None,
+    };
+
+    if let Some(p) = args.load_state.clone() {
+        let s = states::Saved::read(&p)?;
+        s.load(&mut m, &mut args)?;
+        eprintln!("State: {} ({})", p.display(), s.label);
+    }
     if args.midi.is_some() {
         m.record();
     }
@@ -910,6 +944,12 @@ fn run() -> Result<(), String> {
             if let Some(w) = &mut wav {
                 w.write(&s).map_err(|e| format!("wav: {e}"))?;
             }
+            if video.as_ref().is_some_and(|v| !v.add(m.frame().to_vec(), &s)) {
+                break;
+            }
+        }
+        if let Some(v) = video {
+            eprintln!("saved {}", v.finish()?.display());
         }
     } else {
         #[cfg(feature = "window")]
@@ -924,6 +964,7 @@ fn run() -> Result<(), String> {
             #[cfg(feature = "audio")]
             sound.as_ref(),
             &mut wav,
+            video,
         )?;
         #[cfg(not(feature = "window"))]
         return Err("built without the `window` feature; use --headless".into());
@@ -968,6 +1009,10 @@ fn run() -> Result<(), String> {
     }
     if let Some(p) = &args.debug_dump {
         dump(p, &m)?;
+    }
+    if let Some(p) = &args.save_state {
+        states::take(&mut m, &args).write(p)?;
+        eprintln!("saved {}", p.display());
     }
     if args.save_disks {
         for (p, d) in args.floppy.iter().zip(&mut m.board.fdc.drives) {

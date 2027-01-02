@@ -34,6 +34,7 @@ enum Phase {
     Message,
 }
 
+#[derive(Default)]
 pub struct HardDisk {
     pub data: Vec<u8>,
     pub readonly: bool,
@@ -578,6 +579,19 @@ impl Sasi {
         }
     }
 }
+
+state::state_enum!(Phase {
+    Idle, Cmd, DataIn, DataOut, SenseIn, InitOut, EccIn, Status, Message,
+});
+state::state!(HardDisk {
+    data, dirty,
+} skip {
+    readonly, drive_type,
+});
+state::state!(Sasi {
+    disks, phase, cdb, cmd_idx, cur_lun, cur_lba, rem_blks, buf_idx, is_long,
+    is_buf_op, is_alt_track, status, sense_err, sense_lun, sense_lba, buf,
+});
 
 #[cfg(test)]
 mod tests {

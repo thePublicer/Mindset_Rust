@@ -6,11 +6,6 @@ behind most of these. What already works is in the README's status table.
 
 ## Next up
 
-- [ ] **CI (GitHub Actions)**: build, clippy and the tests that need no ROM, on macOS, Linux and
-      Windows. Only macOS is built and run regularly; the others are type-checked by hand.
-- [ ] **Golden-frame tests**: hash the screen and the instruction count after N frames of the DOS,
-      hard-disk, Chess and Vyper boots (skipped without the ROMs, like `sound_reference`). These
-      checks are done by hand now.
 - [ ] **Save IMD disks**: writes to an `.imd` stay in memory and are lost on exit.
 
 ## Needs a real Mindset
@@ -59,10 +54,9 @@ Measurements or recordings would settle these; until then the values are fitted 
 
 ## Window and host
 
-- [ ] **Linux and Windows play-test**: window, debug window, the Windows menu bar and file dialogs, sound, mouse capture (X11 and XWayland) and gamepads.
+- [ ] **Linux and Windows play-test**: window, debug window, save states, video, the Windows menu bar and file dialogs, sound, mouse capture (X11 and XWayland) and gamepads.
 - [ ] **`--hd-ram` in the window**, including a reset: only tested headless.
-- [ ] Save states (the machine is deterministic, so they would also make good test fixtures)
-- [ ] Video recording with sound
+- [ ] Save states and video in the web version
 - [ ] Packages: sign and notarize the macOS app (needs an Apple developer account), sign the Windows
       program; try the Windows and Linux packages by hand.
 

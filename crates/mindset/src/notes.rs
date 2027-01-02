@@ -132,6 +132,8 @@ pub struct Recorder {
     next: u64,
     chips: [Chip; 2],
     notes: Vec<Note>,
+    /// Added to the machine's time: loading a state makes that jump.
+    shift: u64,
 }
 
 impl Recorder {
@@ -141,12 +143,20 @@ impl Recorder {
             next: now,
             chips: Default::default(),
             notes: Vec::new(),
+            shift: 0,
         }
+    }
+
+    /// The machine's time went from `old` to `new` at once: go on as if it
+    /// had not.
+    pub fn jump(&mut self, old: u64, new: u64) {
+        self.shift = self.shift.wrapping_add(old).wrapping_sub(new);
     }
 
     /// Called after every instruction; looks every millisecond.
     #[inline]
     pub fn watch(&mut self, now: u64, left: &Mcs48, right: Option<&Mcs48>) {
+        let now = now.wrapping_add(self.shift);
         for (chip, mcu) in self.chips.iter_mut().zip([Some(left), right]) {
             if let Some(mcu) = mcu {
                 chip.watch_mode(mcu.pc);
@@ -219,6 +229,7 @@ impl Recorder {
 
     /// The notes so far, with those that still sound cut off at `now`.
     pub fn notes(&self, now: u64) -> Vec<Note> {
+        let now = now.wrapping_add(self.shift);
         let mut all = self.notes.clone();
         for (c, chip) in self.chips.iter().enumerate() {
             for (v, voice) in chip.voices.iter().enumerate() {

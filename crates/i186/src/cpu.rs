@@ -1966,6 +1966,13 @@ impl Cpu {
     }
 }
 
+state::state!(Cpu {
+    regs, sregs, ip, flags, halted, nmi, inhibit, seg_ovr, rep, rep_active,
+    waiting, start_ip, instructions, queue, partial, dma_bus, fetch_wait,
+} skip {
+    prefetch_model,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,8 @@
+[package]
+name = "state"
+description = "Reads and writes the state of the emulated devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

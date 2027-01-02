@@ -820,6 +820,16 @@ fn wr<B: Bus>(bus: &mut B, io: bool, addr: u32, sel: ByteSel, data: u16) {
     }
 }
 
+state::state!(CsMap {
+    ucs, lcs, mcs, pcs,
+});
+state::state!(Pcb {
+    relreg, umcs, lmcs, pacs, mmcs, mpcs, prescale, tmr_cnt, tmr_maxa,
+    tmr_maxb, tmr_con, tmrout, intr_vec, primsk, in_service, request,
+    intr_status, tcu_con, dma_icon, ext_con, ext_level, dma_src, dma_dst,
+    dma_tc, dma_con, dma_tmr_pend, dma_last_ch, cs_written, cs_map, ext_drq,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mindset::vdp::{H_VIS, V_VIS};
 
-use crate::{serial, settings, Args};
+use crate::{serial, settings, states, Args};
 
 pub enum Action {
     None,
@@ -25,6 +25,13 @@ pub enum Action {
     EjectPage,
     /// Open the debug window.
     Debug,
+    /// Save the machine's state in this slot, or go on from it.
+    SaveState(usize),
+    LoadState(usize),
+    /// Back to where the machine was before the last load.
+    UndoLoad,
+    /// Start or stop the video.
+    Record,
     Save,
     Quit,
 }
@@ -51,6 +58,7 @@ pub enum Page {
     Machine,
     Serial,
     Cart(usize),
+    States,
     Files(Pick),
 }
 
@@ -100,6 +108,10 @@ pub enum Item {
     Printer,
     EjectPage,
     Debug,
+    SaveState(usize),
+    LoadState(usize),
+    UndoLoad,
+    Record,
     Cable,
     TcpPort,
     Baud,
@@ -145,6 +157,11 @@ pub struct Menu {
     sound: bool,
     /// No machine to run yet: there is no usable system ROM.
     waiting: bool,
+    /// What the save state slots hold, and whether a load can be undone.
+    pub slots: [Option<String>; states::SLOTS],
+    pub can_undo: bool,
+    /// A video is being recorded.
+    pub recording: bool,
     /// Last pointer position, to select a row only when it moves.
     mouse: Option<(f32, f32)>,
 }
@@ -178,6 +195,9 @@ impl Menu {
             confirm: None,
             sound,
             waiting: false,
+            slots: states::slots(),
+            can_undo: false,
+            recording: false,
             mouse: None,
         }
     }
@@ -334,7 +354,17 @@ impl Menu {
                         more(),
                         Item::Open(Page::Machine),
                     ),
+                    row("Save states", more(), Item::Open(Page::States)),
                     row("Take a screenshot", String::new(), Item::Screenshot),
+                    row(
+                        if self.recording {
+                            "Stop the video"
+                        } else {
+                            "Record a video"
+                        },
+                        String::new(),
+                        Item::Record,
+                    ),
                     row("Debug window", String::new(), Item::Debug),
                     row("Reset the machine", String::new(), Item::Reset),
                     row("Save settings", String::new(), Item::Save),
@@ -496,6 +526,23 @@ impl Menu {
                     ),
                 ]
             }
+            Page::States => {
+                let mut v = Vec::new();
+                for (i, s) in self.slots.iter().enumerate() {
+                    let held = s.clone().unwrap_or("(empty)".into());
+                    v.push(row(&format!("Save in {}", i + 1), held, Item::SaveState(i)));
+                }
+                for (i, s) in self.slots.iter().enumerate() {
+                    if let Some(s) = s {
+                        let label = format!("Load {}", i + 1);
+                        v.push(row(&label, s.clone(), Item::LoadState(i)));
+                    }
+                }
+                if self.can_undo {
+                    v.push(row("Undo the last load", String::new(), Item::UndoLoad));
+                }
+                v
+            }
             Page::Files(pick) => {
                 let none = match pick {
                     Pick::Floppy(i) if a.floppy[i].is_some() => Some("(eject)"),
@@ -522,7 +569,8 @@ impl Menu {
             }
         };
         if self.waiting && self.page == Page::Main {
-            v.retain(|r| !matches!(r.item, Item::Resume | Item::Reset | Item::Screenshot | Item::Debug));
+            v.retain(|r| !matches!(r.item, Item::Resume | Item::Reset | Item::Screenshot | Item::Record | Item::Debug
+                | Item::Open(Page::States)));
             v.insert(
                 0,
                 row(
@@ -636,6 +684,10 @@ impl Menu {
             Item::Screenshot => return Action::Screenshot,
             Item::EjectPage => return Action::EjectPage,
             Item::Debug => return Action::Debug,
+            Item::SaveState(i) => return Action::SaveState(i),
+            Item::LoadState(i) => return Action::LoadState(i),
+            Item::UndoLoad => return Action::UndoLoad,
+            Item::Record => return Action::Record,
             Item::Reset => return Action::Reset,
             Item::Save => return Action::Save,
             Item::Quit => return Action::Quit,
@@ -972,6 +1024,7 @@ impl Menu {
         let x0 = PANEL_X + 12;
 
         let title = match self.page {
+            Page::States => "Save states".into(),
             Page::Main => "Mindset".to_string(),
             Page::Display => "Display and sound".into(),
             Page::Input => "Keyboard and mouse".into(),
@@ -1362,6 +1415,7 @@ mod tests {
         ]);
         let pages = [
             Page::Main,
+            Page::States,
             Page::Display,
             Page::Input,
             Page::Machine,

@@ -411,6 +411,12 @@ fn tmask(s: u16, bpp: u16) -> u16 {
     out
 }
 
+state::state!(Gcp {
+    blits, irq, collided, pending,
+} skip {
+    log, recent,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -124,6 +124,13 @@ impl Printer {
     }
 }
 
+// What was printed is on paper.
+state::state!(Printer {
+    mode, a, c, busy_until,
+} skip {
+    enabled, out,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

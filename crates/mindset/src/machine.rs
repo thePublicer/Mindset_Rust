@@ -165,3 +165,9 @@ impl Machine {
         &self.board.vdp.frame
     }
 }
+
+state::state!(Machine {
+    cpu, board, int_state, drq_state,
+} skip {
+    trace, recorder, watch,
+});

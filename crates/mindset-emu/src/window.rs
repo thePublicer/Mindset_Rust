@@ -17,6 +17,8 @@ use crate::menu::{Action, Key as MenuKey, Menu, Pick};
 use crate::menubar::{self, Bar, Cable, Cmd};
 use crate::printer::Printer;
 use crate::serial::TcpBridge;
+use crate::states::{self, Saved};
+use crate::video::{self, Video};
 use crate::videoin::VideoIn;
 use crate::Args;
 
@@ -532,6 +534,10 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
         Cmd::Restart => return Action::Restart,
         Cmd::Screenshot => return Action::Screenshot,
         Cmd::EjectPage => return Action::EjectPage,
+        Cmd::SaveState(i) => return Action::SaveState(i),
+        Cmd::LoadState(i) => return Action::LoadState(i),
+        Cmd::UndoLoad => return Action::UndoLoad,
+        Cmd::Record => return Action::Record,
         Cmd::Save => return Action::Save,
         Cmd::Quit => return Action::Quit,
         Cmd::Pick(_)
@@ -646,6 +652,58 @@ fn restart(
     Ok(())
 }
 
+/// Load the state in a slot, or with `None` undo that.
+fn load_state(
+    m: &mut Machine,
+    args: &mut Args,
+    menu: &mut Menu,
+    undo: &mut Option<Saved>,
+    slot: Option<usize>,
+) -> Result<String, String> {
+    let said = match slot {
+        Some(i) => {
+            let s = Saved::read(&states::slot(i))?;
+            *undo = Some(s.load(m, args)?);
+            format!("Loaded state {}", i + 1)
+        }
+        None => {
+            let s = undo.as_ref().ok_or("There is no load to undo.")?;
+            s.undo(m, args)?;
+            *undo = None;
+            "Back to before the load".into()
+        }
+    };
+    menu.can_undo = undo.is_some();
+    menu.args.floppy = args.floppy.clone();
+    menu.forget_confirm();
+    // Keys and buttons are as the host has them, not as they were then.
+    let k = &mut m.board.keys;
+    k.release_all();
+    k.mouse_left = false;
+    k.mouse_right = false;
+    k.joystick = 0;
+    Ok(said)
+}
+
+/// Start a video, or finish the one that runs.
+fn record(m: &mut Machine, video: &Mutex<Option<Video>>) -> Result<String, String> {
+    let running = video.lock().unwrap().take();
+    if let Some(v) = running {
+        return v.finish().map(|p| {
+            eprintln!("saved {}", p.display());
+            format!("Saved {}", p.display())
+        });
+    }
+    // Without sound output nothing has asked for samples yet.
+    if m.board.audio.rate() == 0 {
+        m.board.audio.set_rate(48_000);
+    }
+    let v = Video::start(&video::new_path(), m.board.audio.rate())?;
+    let said = format!("Recording {}", v.path.display());
+    *video.lock().unwrap() = Some(v);
+    Ok(said)
+}
+
 /// Save the machine's memory and state in a new folder (see `picture_dir`).
 fn dump(m: &Machine) -> Result<String, String> {
     let name = chrono::Local::now()
@@ -678,6 +736,7 @@ pub fn run(
     video_in: Option<VideoIn>,
     #[cfg(feature = "audio")] sound: Option<&crate::sound::SoundOut>,
     wav: &mut Option<crate::wav::WavWriter>,
+    video: Option<Video>,
 ) -> Result<(), String> {
     let (mut win, factor) = open_window(args.scale)?;
     let (frames, mouse_grab) = (args.frames, args.mouse_grab);
@@ -723,13 +782,14 @@ pub fn run(
     let paused = AtomicBool::new(menu.pauses());
     // A genlock source chosen in the menu, on its way to the machine's thread.
     let new_video: Mutex<Option<Option<VideoIn>>> = Mutex::new(None);
+    let video = Mutex::new(video);
     let mut shown = vec![0u32; H_VIS * V_VIS];
     let mut overlay = shown.clone();
     std::thread::scope(|sc| -> Result<(), String> {
         let emu = sc.spawn(|| {
             raise_priority();
             let r = emulate(
-                &shared, &frame_no, &stop, &paused, frames, sink, video_in, &new_video, wav,
+                &shared, &frame_no, &stop, &paused, frames, sink, video_in, &new_video, wav, &video,
             );
             done.store(true, Ordering::Release);
             r
@@ -759,6 +819,9 @@ pub fn run(
         let mut debug: Option<DebugWindow> = None;
         let mut open_debug = args.debug.then_some(DebugPage::Memory);
         let mut debug_chord = false;
+        // Ctrl+Shift+S, L or V is down; what the last loaded state replaced.
+        let mut quick_chord = false;
+        let mut undo: Option<Saved> = None;
         while !quit
             && !crate::pointer::quit_requested()
             && win.is_open()
@@ -801,8 +864,18 @@ pub fn run(
                 }
                 blocked = win.get_keys();
             }
-            let native = chosen.is_some() || !actions.is_empty();
+            // A video that stopped by itself (a full disk) says why here.
+            let failed = {
+                let mut v = video.lock().unwrap();
+                v.take_if(|v| v.failed())
+            };
+            menu.recording = video.lock().unwrap().is_some();
+            let mut native = chosen.is_some() || !actions.is_empty();
             let mut refused: Option<(String, Option<Action>)> = None;
+            if let Some(Err(e)) = failed.map(Video::finish) {
+                eprintln!("video: {e}");
+                refused = Some((e, None));
+            }
             if bar.closed() || native {
                 presses = crate::pointer::Presses::new();
             }
@@ -842,6 +915,20 @@ pub fn run(
                     open_debug = Some(DebugPage::Memory);
                 }
             }
+            // For these the Mindset gets Ctrl and Shift, but not the letter.
+            let quick = [HK::S, HK::L, HK::V]
+                .into_iter()
+                .find(|k| ctrl_shift(&all_held) && all_held.contains(k));
+            if let Some(k) = quick.filter(|_| !quick_chord && !menu.waiting() && !menu.open) {
+                actions.push(match k {
+                    HK::S => Action::SaveState(0),
+                    HK::L => Action::LoadState(0),
+                    _ => Action::Record,
+                });
+                blocked.push(k);
+                native = true;
+            }
+            quick_chord = quick.is_some();
             let elsewhere = debug.as_mut().is_some_and(|d| d.has_keys());
             // Right-click opens the menu too, unless the Mindset has the mouse.
             let right_click = right_press
@@ -986,6 +1073,40 @@ pub fn run(
                             open_debug = Some(DebugPage::Memory);
                             Ok(())
                         }
+                        Action::SaveState(i) => {
+                            states::take(m, args).write(&states::slot(i)).map(|()| {
+                                menu.slots = states::slots();
+                                let s = format!("Saved state {}", i + 1);
+                                if native {
+                                    win.set_title(&s);
+                                    notice = Some(Instant::now() + Duration::from_secs(4));
+                                }
+                                menu.say(s);
+                            })
+                        }
+                        Action::LoadState(_) | Action::UndoLoad => {
+                            let slot = match a {
+                                Action::LoadState(i) => Some(i),
+                                _ => None,
+                            };
+                            load_state(m, args, &mut menu, &mut undo, slot).map(|s| {
+                                menu.open = false;
+                                held.clear();
+                                blocked = all_held.clone();
+                                shown.copy_from_slice(m.frame());
+                                if let Some(d) = &mut debug {
+                                    d.stale();
+                                }
+                                win.set_title(&s);
+                                notice = Some(Instant::now() + Duration::from_secs(4));
+                            })
+                        }
+                        Action::Record => record(m, &video).map(|s| {
+                            menu.recording = !menu.recording;
+                            menu.open = false;
+                            win.set_title(&s);
+                            notice = Some(Instant::now() + Duration::from_secs(4));
+                        }),
                         Action::EjectPage => {
                             if let Some(p) = printer.as_mut() {
                                 p.eject();
@@ -1203,6 +1324,13 @@ pub fn run(
         stop.store(true, Ordering::Release);
         emu.join().unwrap()
     })?;
+    if let Some(v) = video.into_inner().unwrap() {
+        // The disks are still to be written, so this must not stop the exit.
+        match v.finish() {
+            Ok(p) => eprintln!("saved {}", p.display()),
+            Err(e) => eprintln!("video: {e}"),
+        }
+    }
     Ok(())
 }
 
@@ -1224,6 +1352,7 @@ fn emulate(
     mut video_in: Option<VideoIn>,
     new_video: &Mutex<Option<Option<VideoIn>>>,
     wav: &mut Option<crate::wav::WavWriter>,
+    video: &Mutex<Option<Video>>,
 ) -> Result<(), String> {
     #[cfg(not(feature = "audio"))]
     let _ = &sink;
@@ -1242,7 +1371,8 @@ fn emulate(
             }
             continue;
         }
-        let samples = {
+        let filming = video.lock().unwrap().is_some();
+        let (samples, picture) = {
             let changed = new_video.lock().unwrap().take();
             if let Some(v) = changed {
                 video_in = v;
@@ -1259,12 +1389,16 @@ fn emulate(
                 v.store(&mut m);
             }
             m.run_frame();
-            m.board.audio.take_samples()
+            let samples = m.board.audio.take_samples();
+            (samples, filming.then(|| m.frame().to_vec()))
         };
         n += 1;
         frame_no.store(n, Ordering::Release);
         if let Some(w) = wav {
             w.write(&samples).map_err(|e| format!("wav: {e}"))?;
+        }
+        if let (Some(p), Some(v)) = (picture, video.lock().unwrap().as_ref()) {
+            v.add(p, &samples);
         }
 
         // Frames go out on a steady clock. With sound, the queue depth only
