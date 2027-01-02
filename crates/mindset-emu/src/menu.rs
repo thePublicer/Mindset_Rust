@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mindset::vdp::{H_VIS, V_VIS};
 
-use crate::{serial, settings, states, Args};
+use crate::{serial, settings, states, Args, CF_SLOT};
 
 pub enum Action {
     None,
@@ -69,6 +69,7 @@ pub enum Pick {
     Genlock,
     Bios,
     Hd,
+    Cf,
     Cart(usize),
     CartLo(usize),
     CartHi(usize),
@@ -80,6 +81,7 @@ impl Pick {
             Pick::Floppy(_) => &["imd", "img", "ima", "dsk"],
             Pick::Genlock => &["png", "rgb", "rgb24", "raw"],
             Pick::Hd => &["hdv", "img", "hda", "dsk"],
+            Pick::Cf => &["img", "hdv", "raw", "dsk"],
             _ => &["rom", "bin"],
         }
     }
@@ -105,6 +107,7 @@ pub enum Item {
     HdReadonly,
     HdType,
     HdRam,
+    CfSlot,
     Printer,
     EjectPage,
     Debug,
@@ -167,6 +170,7 @@ pub struct Menu {
 }
 
 const TCP_PORT: u16 = 2323;
+pub const NEEDS_XTIDE: &str = "The card needs the XTIDE Universal BIOS cartridge.";
 
 /// Rows that fit on the panel.
 const ROWS: usize = 16;
@@ -297,6 +301,7 @@ impl Menu {
             Pick::Bios if a.bios.is_none() => &a.rom_dir,
             Pick::Bios => &a.bios,
             Pick::Hd => &a.hd,
+            Pick::Cf => &a.cf,
             Pick::Cart(i) => &a.cart[i].rom,
             Pick::CartLo(i) => &a.cart[i].lo,
             Pick::CartHi(i) => &a.cart[i].hi,
@@ -478,6 +483,12 @@ impl Menu {
                         Item::HdType,
                     ),
                     row("RAM disk", onoff(a.hd_ram), Item::HdRam),
+                    row(
+                        "CompactFlash card",
+                        file(&a.cf, "(none)"),
+                        Item::Open(Page::Files(Pick::Cf)),
+                    ),
+                    row("  In rear slot", a.cf_slot.to_string(), Item::CfSlot),
                     row("RS-232 module", self.cable(), Item::Open(Page::Serial)),
                     row(
                         "Printer",
@@ -548,6 +559,7 @@ impl Menu {
                     Pick::Floppy(i) if a.floppy[i].is_some() => Some("(eject)"),
                     Pick::Floppy(_) | Pick::Bios => None,
                     Pick::Hd => Some("(no hard disk)"),
+                    Pick::Cf => Some("(no card)"),
                     _ => Some("(none)"),
                 };
                 let mut v = Vec::new();
@@ -776,6 +788,12 @@ impl Menu {
                 }
                 false
             }
+            Item::CfSlot => {
+                let taken = a.taken_slots();
+                let free: Vec<u8> = (0..6).filter(|s| !taken[*s as usize]).collect();
+                a.cf_slot = step(&free, a.cf_slot, dir, wrap);
+                false
+            }
             Item::Printer => {
                 a.printer = match a.printer {
                     Some(_) => None,
@@ -820,6 +838,7 @@ impl Menu {
             }
             _ => return Action::None,
         };
+        self.make_room();
         if matches!(item, Item::Cable | Item::TcpPort) && serial::port(&self.args).is_some() {
             self.message = format!("Connect a terminal to 127.0.0.1, port {}.", self.tcp_port);
         }
@@ -837,14 +856,21 @@ impl Menu {
     }
 
     fn chosen(&mut self, path: Option<PathBuf>) -> Action {
+        self.message.clear();
         let Page::Files(pick) = self.page else {
             return Action::None;
         };
         let action = self.put(pick, path);
         if !matches!(action, Action::Floppy(..) | Action::Genlock(_)) {
+            let moved = std::mem::take(&mut self.message);
             self.leave();
-            if self.pending() && !self.waiting {
+            if !moved.is_empty() {
+                self.say(moved);
+            } else if self.pending() && !self.waiting {
                 self.say("Takes effect when the machine restarts.");
+            }
+            if pick == Pick::Cf && self.card_needs_cart() {
+                self.say(NEEDS_XTIDE);
             }
         }
         action
@@ -864,6 +890,13 @@ impl Menu {
                 }
             }
             Pick::Hd => a.hd = path,
+            Pick::Cf => {
+                // The geometry belonged to the other card.
+                if a.cf != path {
+                    a.cf_chs = None;
+                }
+                a.cf = path;
+            }
             Pick::Cart(i) => {
                 let c = &mut a.cart[i];
                 (c.rom, c.lo, c.hi) = (path, None, None);
@@ -877,7 +910,26 @@ impl Menu {
                 a.cart[i].rom = None;
             }
         }
+        self.make_room();
         Action::None
+    }
+
+    /// Move the card to a slot that no other module uses, if it must.
+    pub fn make_room(&mut self) {
+        let a = &mut self.args;
+        if a.cf.is_some() && a.taken_slots()[a.cf_slot as usize] {
+            a.cf_slot = CF_SLOT;
+            self.message = format!("The CompactFlash card moves to slot {CF_SLOT}.");
+        }
+    }
+
+    /// A card, but no cartridge that could start from it.
+    pub fn card_needs_cart(&self) -> bool {
+        let a = &self.args;
+        a.cf.is_some()
+            && a.cart
+                .iter()
+                .all(|c| c.rom.is_none() && c.lo.is_none() && c.hi.is_none())
     }
 
     /// Open the file list where the current file is.
@@ -901,6 +953,7 @@ impl Menu {
             Pick::Genlock => a.genlock.as_ref().filter(|g| *g != "-").map(PathBuf::from),
             Pick::Bios => a.bios.clone().or(a.rom_dir.clone()),
             Pick::Hd => a.hd.clone(),
+            Pick::Cf => a.cf.clone(),
             Pick::Cart(i) => cart(i),
             Pick::CartLo(i) => a.cart[i].lo.clone().or(cart(i)),
             Pick::CartHi(i) => a.cart[i].hi.clone().or(cart(i)),
@@ -1295,6 +1348,42 @@ mod tests {
     }
 
     #[test]
+    fn card_keeps_out_of_other_modules_slots() {
+        let mut m = menu(&["--stereo", "--cf-chs", "612,4,17", "--cf", "/a.img"]);
+        m.go(Page::Machine, 0);
+        assert_eq!(value(&m, "CompactFlash card"), "a.img");
+        go(&mut m, "In rear slot");
+        // Slot 0 has the stereo module.
+        let slots: Vec<u8> = (0..6)
+            .map(|_| {
+                m.key(Key::Enter);
+                m.args.cf_slot
+            })
+            .collect();
+        assert_eq!(slots, [5, 1, 2, 3, 4, 5]);
+        assert!(m.pending());
+        m.args.cf_slot = 3;
+        go(&mut m, "Printer");
+        m.key(Key::Enter);
+        assert_eq!(m.args.cf_slot, CF_SLOT);
+        assert!(m.message.contains("slot 4"));
+        m.args.cf_slot = 2;
+        m.put(Pick::Hd, Some("/c.hdv".into()));
+        assert_eq!(m.args.cf_slot, CF_SLOT);
+        // The same card keeps its geometry, another one has its own.
+        m.put(Pick::Cf, Some("/a.img".into()));
+        assert_eq!(m.args.cf_chs, Some((612, 4, 17)));
+        m.go(Page::Files(Pick::Cf), 0);
+        m.chosen(Some("/b.img".into()));
+        assert!(m.args.cf_chs.is_none());
+        assert_eq!(m.message, NEEDS_XTIDE);
+        m.put(Pick::Cart(0), Some("/xub.bin".into()));
+        assert!(!m.card_needs_cart());
+        m.put(Pick::Cf, None);
+        assert!(!settings::machine_options(&m.args).iter().any(|o| o.starts_with("--cf")));
+    }
+
+    #[test]
     fn rs232_cable_is_live_and_the_module_is_not() {
         let mut m = menu(&[]);
         m.go(Page::Serial, 0);
@@ -1410,6 +1499,8 @@ mod tests {
             "--cart1-lo",
             "/c/Mindset-HardDisk-Cart-LO-U3-27C64-A900.bin",
             "--hd-ram",
+            "--cf",
+            "/cards/mindset.img",
             "--rs232",
             "tcp:2323",
         ]);

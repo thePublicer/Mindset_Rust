@@ -496,6 +496,7 @@ fn prompt(p: Pick) -> &'static str {
         Pick::Genlock => "Choose a picture or 752x480 RGB24 video for genlock",
         Pick::Bios => "Choose the Mindset's system ROM",
         Pick::Hd => "Choose a hard disk image",
+        Pick::Cf => "Choose a CompactFlash card image",
         Pick::Cart(_) => "Choose a cartridge ROM",
         Pick::CartLo(_) => "Choose the cartridge's even (LO) EPROM",
         Pick::CartHi(_) => "Choose the cartridge's odd (HI) EPROM",
@@ -521,6 +522,10 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
             a.hd_type = t;
             return Action::None;
         }
+        Cmd::CfSlot(s) => {
+            a.cf_slot = s;
+            return Action::None;
+        }
         Cmd::Cable(c) => {
             let tcp = menu.tcp_port();
             menu.args.rs232 = match c {
@@ -529,6 +534,7 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
                 Cable::Loopback => Some("loopback".into()),
                 Cable::Tcp => Some(format!("tcp:{tcp}")),
             };
+            menu.make_room();
         }
         Cmd::Reset => return Action::Reset,
         Cmd::Restart => return Action::Restart,
@@ -1230,13 +1236,20 @@ pub fn run(
                 // restart for later.
                 asked_restart = true;
                 paused.store(true, Ordering::Release);
-                let body = "This change takes effect when the Mindset restarts. Anything \
+                let mut body = String::new();
+                if menu.card_needs_cart() {
+                    body = format!(
+                        "{} Choose it under Machine > Cartridge 1.\n\n",
+                        crate::menu::NEEDS_XTIDE
+                    );
+                }
+                body += "This change takes effect when the Mindset restarts. Anything \
                     not saved in the running program is lost. Later, use Machine > \
                     Restart to Apply Changes.";
                 if menubar::ask(
                     &mut win,
                     "Restart the Mindset now?",
-                    body,
+                    &body,
                     "Restart",
                     "Later",
                 ) {

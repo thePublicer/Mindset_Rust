@@ -19,6 +19,7 @@ pub enum Cmd {
     Beeper(u32),
     Ram(Option<u32>),
     HdType(Option<u8>),
+    CfSlot(u8),
     Cable(Cable),
     Baud(u32),
     Pause,
@@ -180,6 +181,21 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         Node::Line,
         item("RAM Disk", Cmd::Toggle(Item::HdRam)).check(a.hd_ram),
     ];
+    let taken = a.taken_slots();
+    let cf = vec![
+        choose("Image", Pick::Cf),
+        clear("Remove", Pick::Cf),
+        Node::Sub(
+            "Rear Slot".into(),
+            (0..6)
+                .map(|s| {
+                    item(format!("Slot {s}"), Cmd::CfSlot(s))
+                        .check(a.cf_slot == s)
+                        .enable(!taken[s as usize])
+                })
+                .collect(),
+        ),
+    ];
     let cart = |i: usize| {
         Node::Sub(
             format!("Cartridge {}", i + 1),
@@ -232,6 +248,7 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
         ),
         item("Stereo Sound Module", Cmd::Toggle(Item::Stereo)).check(a.stereo),
         Node::Sub("Hard Disk".into(), hd),
+        Node::Sub("CompactFlash Card".into(), cf),
         Node::Sub("RS-232 Module".into(), rs232),
         item("Printer", Cmd::Toggle(Item::Printer)).check(a.printer.is_some()),
         cart(0),
@@ -966,6 +983,16 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn card_has_a_free_slot() {
+        let args = ["--cf", "/a.img", "--stereo", "--cf-slot", "5"].map(String::from);
+        let menu = Menu::new(&crate::parse_args(args.to_vec()).unwrap(), true);
+        let v = all(&menu);
+        assert!(find(&v, Cmd::CfSlot(5)).0 && !find(&v, Cmd::CfSlot(4)).0);
+        assert!(!find(&v, Cmd::CfSlot(0)).1 && find(&v, Cmd::CfSlot(1)).1);
+        assert!(find(&v, Cmd::Clear(Pick::Cf)).1);
     }
 
     #[test]

@@ -277,7 +277,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         hd_ram: false,
         hd_type: None,
         cf: None,
-        cf_slot: 4,
+        cf_slot: CF_SLOT,
         cf_chs: None,
         rs232: None,
         printer: None,
@@ -585,6 +585,23 @@ fn save_picture(path: &Path, frame: &[u32], w: usize, h: usize) -> std::io::Resu
     w.write_image_data(&data).map_err(std::io::Error::other)
 }
 
+/// The rear slot that the CompactFlash module is in by default.
+const CF_SLOT: u8 = 4;
+
+impl Args {
+    /// Which rear slots have one of Mindset's own modules.
+    fn taken_slots(&self) -> [bool; 6] {
+        [
+            self.stereo,
+            self.rs232.is_some(),
+            self.hd.is_some() || self.hd_ram,
+            self.printer.is_some(),
+            false,
+            false,
+        ]
+    }
+}
+
 /// The options without anything that needs a file: the machine that stands
 /// still behind the menu until a system ROM is chosen. Its own options must
 /// name no disk or NVRAM, or they would be overwritten on exit.
@@ -739,13 +756,7 @@ fn build(args: &Args) -> Result<Machine, String> {
         if d.len() < 512 || d.len() % 512 != 0 {
             return Err(format!("{}: not a raw disk image", p.display()));
         }
-        let taken = [
-            args.stereo,
-            args.rs232.is_some(),
-            args.hd.is_some() || args.hd_ram,
-            args.printer.is_some(),
-        ];
-        if taken.get(args.cf_slot as usize) == Some(&true) {
+        if args.taken_slots()[args.cf_slot as usize] {
             return Err(format!("--cf-slot {}: the slot has another module", args.cf_slot));
         }
         let ide = &mut m.board.ide;

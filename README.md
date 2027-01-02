@@ -82,8 +82,8 @@ size. Windows has no shortcuts, because Mindset software uses Ctrl and Alt itsel
 The same settings are in a menu drawn in the window, which is the only one on Linux: right-click or
 press Ctrl+Shift+M (use the keys while the Mindset has the mouse). It pauses the machine and changes floppies, window size, RGB or composite
 picture, volume, genlock picture or video, mouse port and ghost keys at once; the system ROM,
-memory, stereo module, hard disk, RAM disk, RS-232 module, printer and cartridges take effect with "Restart
-with these settings". With the RS-232 module fitted, its cable (nothing, loopback plug or a TCP
+memory, stereo module, hard disk, RAM disk, CompactFlash card, RS-232 module, printer and cartridges
+take effect with "Restart with these settings". With the RS-232 module fitted, its cable (nothing, loopback plug or a TCP
 port), port number and speed change at once. Arrow keys, Enter
 and Esc or the mouse work it; in a file list, a letter jumps to a name and Tab shows all files.
 Changed raw floppy images are only written with "Save changes to floppy images" on
@@ -182,7 +182,8 @@ of XTIDE Universal BIOS as a cartridge. Nobody has built such a module yet:
 
 `--cf-slot 0-5` picks the rear slot (default 4) and `--cf-chs c,h,s` the geometry that the card reports
 (default 16 heads, 63 sectors). The boot sectors of the image must be made for that geometry. The image
-is written back on exit if it changed. The settings menu has no entry for the card, but keeps the options.
+is written back on exit if it changed. Both menus have the card and its slot under Machine; the geometry is
+an option only, and choosing another card in a menu sets it back to the default.
 
 RS-232 (Slot 1): `--rs232 tcp:2323` listens on 127.0.0.1:2323 at 9600 baud 8N1 (`--rs232-baud`),
 so `nc 127.0.0.1 2323` talks to DOS's `AUX` (e.g. `copy aux con`, `ctty aux`);
