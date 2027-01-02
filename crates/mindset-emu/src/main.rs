@@ -167,7 +167,8 @@ Debug:
                         window)
   --menu-keys <keys>    Play keys in the window, 0.1 s each: m (open or close the
                         menu), u d l r (arrows), e (Enter), b (back), t (Tab),
-                        . (wait 1 s)
+                        . (wait 1 s). The menu ignores the real mouse and
+                        keyboard until the last one
   --pad-log             Print every gamepad -> joystick change (window)
   --rs232-log           Print bytes passing through the RS-232 TCP bridge
 ";

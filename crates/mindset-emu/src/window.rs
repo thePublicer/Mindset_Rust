@@ -969,13 +969,16 @@ pub fn run(
                 && mouse.capture
                 && !mouse.captured
                 && win.get_mouse_pos(MouseMode::Discard).is_some();
+            // `--menu-keys` play alone: a pointer that crosses the window would
+            // select another row under them.
+            let playing = script.len() > 0;
             let mut scripted = None;
             if Instant::now() >= script_at {
                 scripted = script.next();
                 let ms = if scripted == Some(b'.') { 1000 } else { 100 };
                 script_at = Instant::now() + Duration::from_millis(ms);
             }
-            let toggle = chord && !menu_chord || right_click || scripted == Some(b'm');
+            let toggle = !playing && (chord && !menu_chord || right_click) || scripted == Some(b'm');
             menu_chord = chord;
             let was_open = menu.open;
             if toggle {
@@ -986,7 +989,7 @@ pub fn run(
                 }
             } else if menu.open {
                 for k in win.get_keys_pressed(KeyRepeat::Yes) {
-                    if let Some(k) = menu_key(k).filter(|_| menu.open && !chord) {
+                    if let Some(k) = menu_key(k).filter(|_| menu.open && !chord && !playing) {
                         actions.push(menu.key(k));
                     }
                 }
@@ -1004,12 +1007,12 @@ pub fn run(
                     actions.push(menu.key(k));
                 }
                 if let Some((x, y)) = win.get_mouse_pos(MouseMode::Discard) {
-                    if menu.open {
+                    if menu.open && !playing {
                         actions.push(menu.pointer(x, y, left_press));
                     }
                 }
                 if let Some((_, dy)) = win.get_scroll_wheel() {
-                    if dy != 0.0 && menu.open {
+                    if dy != 0.0 && menu.open && !playing {
                         let k = if dy > 0.0 { MenuKey::Up } else { MenuKey::Down };
                         actions.push(menu.key(k));
                     }
