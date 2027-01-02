@@ -92,6 +92,8 @@ dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 
 
   <div class="cols">
     <fieldset><legend>Disks and cartridges</legend><div id="slots"></div>
+      <div class="slot" id="fresh"><label for="size">Blank card</label><select id="size"><option value="1">1 MB<option value="2">2 MB<option value="4">4 MB<option value="8">8 MB<option value="16" selected>16 MB</select><button id="make">Make</button></div>
+      <p class="soft" style="margin-top:10px">A CompactFlash card is a hard disk. It needs the cartridge <a href="https://github.com/thePublicer/XTIDE_Mindset/releases" target="_blank">XTIDE Universal BIOS</a> (xub_mindset.bin).</p>
       <p class="soft" style="margin-top:10px">Or drop a file on this page. No program at hand? Try <a href="https://github.com/thePublicer/mindset_computer_doc/releases/tag/games-1.0" target="_blank">three small games</a>.</p></fieldset>
     <fieldset><legend>Machine</legend>
       <div class="slot"><label for="ram">Memory</label><select id="ram"><option value="0">As built<option value="384">384 KB<option value="512">512 KB</select></div>
@@ -139,9 +141,26 @@ var MindsetPage = (function () {
     parts.slice(2).forEach((p, i) => out.set(p, 0x8000 + i * 0x800));
     return out;
   }
-  function kind(name, d) {                  // "rom", "disk", "cart", "program" or an Error
+  // A hard disk image: too big for a floppy, or with a partition table that fits it. Small cards are smaller than floppies.
+  function isCard(d) {
+    if (!d.length || d.length % 512) return false;
+    if (d.length > 0x2D0000) return true;
+    if (d[510] !== 0x55 || d[511] !== 0xAA) return false;
+    const long = at => d[at] + d[at + 1] * 0x100 + d[at + 2] * 0x10000 + d[at + 3] * 0x1000000, sectors = d.length / 512;
+    let used = 0;
+    for (let at = 0x1BE; at < 0x1FE; at += 16) {
+      if (d[at] & 0x7F) return false;
+      if (!d[at + 4]) continue;
+      if (!long(at + 8) || !long(at + 12) || long(at + 8) + long(at + 12) > sectors) return false;
+      used++;
+    }
+    return used > 0;
+  }
+  function kind(name, d) {                  // "rom", "disk", "card", "cart", "program" or an Error
     const ext = (/\.([^.]*)$/.exec(name) || ["", ""])[1].toLowerCase();
     if (isBoot(d) && !["img", "ima", "dsk", "imd"].includes(ext)) return "rom";
+    if (["img", "ima", "dsk", "raw"].includes(ext) && isCard(d)) return "card";
+    if (ext === "hdv" || ext === "raw") throw Error(`${name}: ${ext === "raw" ? "not an image of a card" : "the SASI hard disk works only in the program. Make a card image of it with mindsetcf.pl of XTIDE_Mindset"}`);
     if (["img", "ima", "dsk", "imd"].includes(ext)) return "disk";
     if (ext === "exe" || ext === "com" && (d[0] === 77 && d[1] === 90 || d[0] === 90 && d[1] === 77)) throw Error(`${name} needs MS-DOS. Put it on a disk with the Disk Builder, and start it from there`);
     if (ext === "com") return "program";
@@ -235,7 +254,7 @@ var MindsetPage = (function () {
       return [sx, sy];
     };
   }
-  return {PARTS, KEYS, crc32, isBoot, joinRom, kind, cartridge, missingCalls, keyboard, mouse};
+  return {PARTS, KEYS, crc32, isBoot, isCard, joinRom, kind, cartridge, missingCalls, keyboard, mouse};
 })();
 </script>
 <script id="hang">
@@ -542,17 +561,20 @@ var MindsetHang = (function () {
 "use strict";
 const $ = id => document.getElementById(id), P = MindsetPage;
 const FPS = 59.94, LEAD = .07;              // seconds of sound made ahead
-const media = [null, null, null, null];     // names in drive A, drive B, cartridge 1, cartridge 2
+const CARD = 4, CARD_MAX = 0x10000000;       // 256 MB: it is all in memory
+const media = [null, null, null, null, null];        // names in drive A, drive B, cartridge 1, cartridge 2, CompactFlash
 let X = null, W = 0, rom = null, running = false, paused = false, frames = 0;
 let ctx = null, gain = null, next = 0, muted = false, recording = false, picked = null, slots = [];
 const hints = ["", ""];                     // about a program in each cartridge slot
 let tried = null;                           // a disk of the Disk Builder: {slot, starts}
+let fresh = false;                          // the card was made here and has no DOS yet
 let borrowed = false;                       // a changed BIOS of "Try it": neither it nor its settings are kept
 let padBits = 0, keyBits = 0, moveX = 0, moveY = 0, buttons = 0;
 const steps = P.mouse(), keys = P.keyboard((r, c, d) => X.key(W, r, c, d));
 const g = $("screen").getContext("2d", {alpha: false});
 
 const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : "soft"; };
+const changed = i => i < 2 ? X.disk_changed(W, i) : i === CARD && X.card_changed(W);
 const bytes = (at, n) => new Uint8Array(X.memory.buffer, at, n);
 const give = d => bytes(X.buffer(W, d.length), d.length).set(d);
 const store = {                             // may be forbidden or full: then nothing is remembered
@@ -592,7 +614,7 @@ function powerOn() {
   $("forget").hidden = !store.get("rom");
   pause(false);
   if (!running) { running = true; requestAnimationFrame(loop); }
-  say(hints.join("") + diskHint() || (rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it"));
+  say(hints.join("") + cardHint() + diskHint() || (rom.length > 0x9800 ? "Mindset II, BIOS 2.10" : "Mindset, 256 KB unless you change it"));
 }
 function toScreen() {                       // give it the keyboard, and show it
   $("screen").focus({preventScroll: true});
@@ -791,7 +813,7 @@ function save(blob, name) {
   a.href = url; a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
-["Drive A", "Drive B", "Cartridge 1", "Cartridge 2"].forEach((title, i) => {
+["Drive A", "Drive B", "Cartridge 1", "Cartridge 2", "Card"].forEach((title, i) => {
   const row = document.createElement("div");
   row.className = "slot";
   row.innerHTML = `<span>${title}</span><span class="file"></span><span class="row"><button>Open</button><button>Save</button><button>Take out</button></span>`;
@@ -799,14 +821,16 @@ function save(blob, name) {
   for (const [b, what] of [[open, "Open a file for"], [keep, "Save"], [out, "Take out"]]) b.setAttribute("aria-label", `${what} ${title}`);
   open.onclick = () => pick([i]);
   keep.onclick = () => {
-    const at = X.read_disk(W, i), n = X.out_len(W);
+    const at = i === CARD ? X.read_card(W) : X.read_disk(W, i), n = i === CARD ? X.card_len(W) : X.out_len(W);
     if (!n) return say("This disk has a special format that cannot be saved here", true);
-    save(new Blob([bytes(at, n).slice()]), media[i].replace(/\.[^.]*$/, "") + ".img");
+    save(new Blob([bytes(at, n)]), media[i].replace(/\.[^.]*$/, "") + ".img");
     refreshSlots();
   };
   out.onclick = () => {
-    if (i < 2 && X.disk_changed(W, i) && !confirm("The Mindset has written to this disk. Take it out without saving?")) return;
-    if (i < 2) { X.eject_disk(W, i); if (tried && tried.slot === i) tried = null; } else { X.eject_cartridge(W, i - 2); hints[i - 2] = ""; }
+    if (changed(i) && !confirm(`The Mindset has written to this ${i === CARD ? "card" : "disk"}. Take it out without saving?`)) return;
+    if (i < 2) { X.eject_disk(W, i); if (tried && tried.slot === i) tried = null; }
+    else if (i === CARD) { X.eject_card(W); fresh = false; }
+    else { X.eject_cartridge(W, i - 2); hints[i - 2] = ""; }
     media[i] = null;
     refreshSlots();
     if (i > 1 && rom) powerOn();
@@ -816,13 +840,31 @@ function save(blob, name) {
 });
 function refreshSlots() {
   slots.forEach((s, i) => {
-    const changed = i < 2 && X.disk_changed(W, i), text = media[i] ? (changed ? "* " : "") + media[i] : "empty";
-    if (s.file.textContent !== text) { s.file.textContent = text; s.file.title = changed ? "Changed by the Mindset, not saved yet" : text; }
-    s.keep.hidden = i > 1 || !media[i];
+    const dirty = changed(i), text = media[i] ? (dirty ? "* " : "") + media[i] : "empty";
+    if (s.file.textContent !== text) { s.file.textContent = text; s.file.title = dirty ? "Changed by the Mindset, not saved yet" : text; }
+    s.keep.hidden = i === 2 || i === 3 || !media[i];
     s.out.hidden = !media[i];
   });
+  $("fresh").hidden = !!media[CARD];
+  if (changed(CARD)) fresh = false;
   const on = X.lights(W);
   [...$("lights").children].forEach((l, i) => l.classList.toggle("on", !!(on >> i & 1)));
+}
+$("make").onclick = () => {
+  const mb = Number($("size").value);
+  X.new_card(W, mb);
+  media[CARD] = `card-${mb}MB.img`;
+  fresh = true;
+  refreshSlots();
+  if (!rom) return say(`The card is ready. ${cardHint()}`);
+  powerOn();
+  toScreen();
+};
+function cardHint() {
+  if (!media[CARD]) return "";
+  if (!media[2] && !media[3]) return "The card needs a cartridge: open xub_mindset.bin in Cartridge 1. ";
+  if (!fresh) return "";
+  return `The card has no DOS yet. ${media[0] ? "Press A" : "Open your MS-DOS disk in drive A, press Restart, then press A"} while the cartridge looks for drives. Then type A: and SYS C: and COPY COMMAND.COM C: `;
 }
 function pick(where) { picked = where; $("file").value = ""; $("file").click(); }
 $("rom").onclick = $("other").onclick = () => pick("rom");
@@ -837,7 +879,7 @@ async function openFiles(files, where, trial) {      // trial = "start" or "file
   try {
     const all = [];
     for (const f of files) {
-      if (f.size > 5e6) throw Error(`${f.name} is too big for a disk or a cartridge`);
+      if (f.size > CARD_MAX) throw Error(`${f.name} is too big: a card holds 256 MB at most here`);
       all.push({name: f.name, data: new Uint8Array(await f.arrayBuffer())});
     }
     if (!all.length) return;
@@ -849,11 +891,11 @@ async function openFiles(files, where, trial) {      // trial = "start" or "file
     for (const {name, data} of all) {
       const kind = P.kind(name, data), calls = kind === "program" ? P.missingCalls(data) : [];
       if (kind === "rom") { useRom(data); continue; }
-      const mine = kind === "disk" ? [0, 1] : [2, 3];
+      const mine = kind === "disk" ? [0, 1] : kind === "card" ? [CARD] : [2, 3];
       let slot = where && where[0];
       if (kind === "program") slot = slot ?? 2;               // the first one starts
       if (slot === undefined || slot === null) slot = mine.find(i => !media[i]) ?? mine[0];
-      if (!mine.includes(slot)) throw Error(`${name} is a ${kind === "disk" ? "disk" : "cartridge"}, and does not fit there`);
+      if (!mine.includes(slot)) throw Error(`${name} is a ${kind === "disk" ? "disk" : kind === "card" ? "card" : "cartridge"}, and does not fit there`);
       if (kind === "disk") {
         if (X.disk_changed(W, slot) && !confirm("The Mindset has written to the disk in this drive. Replace it without saving?")) continue;
         give(data); X.insert_disk(W, slot);
@@ -863,6 +905,11 @@ async function openFiles(files, where, trial) {      // trial = "start" or "file
         if (trial && hints[0]) {                              // a program of "Try it" would start instead of the disk
           X.eject_cartridge(W, 0); media[2] = null; hints[0] = ""; restart = true;
         }
+      } else if (kind === "card") {
+        if (changed(CARD) && !confirm("The Mindset has written to the card. Replace it without saving?")) continue;
+        give(data); X.insert_card(W);
+        fresh = false;
+        restart = true;
       } else {
         give(kind === "program" ? P.cartridge(data) : data);
         X.insert_cartridge(W, slot - 2);
@@ -873,7 +920,7 @@ async function openFiles(files, where, trial) {      // trial = "start" or "file
       media[slot] = name;
     }
     refreshSlots();
-    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${$("rom").textContent === "Switch on" ? "Now switch on" : "Now choose the ROM"}. ${diskHint()}`);
+    if (!rom) return say(`${all.map(f => f.name).join(", ")}: ready. ${$("rom").textContent === "Switch on" ? "Now switch on" : "Now choose the ROM"}. ${cardHint()}${diskHint()}`);
     if (restart) powerOn(); else if (tried) say(diskHint());
     toScreen();
   } catch (e) { say(e.message, true); }
@@ -902,7 +949,7 @@ $("forget").onclick = () => {
   if (!rom) return location.reload();       // to ask for the ROM again
   say("Forgotten. The machine runs on until you close the page");
 };
-addEventListener("beforeunload", e => { if (X && (X.disk_changed(W, 0) || X.disk_changed(W, 1))) e.preventDefault(); });
+addEventListener("beforeunload", e => { if (X && media.some((m, i) => changed(i))) e.preventDefault(); });
 addEventListener("pagehide", () => { if (rom && X && !$("forget").hidden) keepSettings(); });
 
 (async () => {

@@ -59,10 +59,11 @@ packages are not signed by Apple or Microsoft, so both systems warn the first ti
 that also works offline. It needs Python 3 and `rustup target add wasm32-unknown-unknown`. A built
 copy is [online](https://thepublicer.github.io/mindset_computer_doc/tools/emulator.html).
 
-The page has two floppies (changes are kept when you save the disk as an `.img`), two cartridges,
-sound with the stereo module, mouse, gamepads and a joystick for touch screens. It also runs
+The page has two floppies (changes are kept when you save the disk as an `.img`), two cartridges, a
+CompactFlash card for the XTIDE Universal BIOS cartridge (own images up to 256 MB, or a new blank one; save it to
+keep changes), sound with the stereo module, mouse, gamepads and a joystick for touch screens. It also runs
 `.COM` programs, from a cartridge that it makes itself. It asks for the
-system ROM and remembers it in the browser. The hard disk, RS-232, printer, genlock and composite view are
+system ROM and remembers it in the browser. The SASI hard disk, RS-232, printer, genlock and composite view are
 only in the program. `crates/mindset-web` is the part between the page and `crates/mindset`.
 
 ## Run

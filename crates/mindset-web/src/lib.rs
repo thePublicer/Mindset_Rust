@@ -7,10 +7,12 @@
 //! Everything runs on the page's one thread.
 
 use mindset::fdc::Disk;
+use mindset::ide::default_chs;
 use mindset::keyboard::{Key, Typer};
+use mindset::sasi::HardDisk;
 use mindset::vdp::{H_VIS, V_VIS};
 use mindset::watch::Step;
-use mindset::{Config, Machine, RomSet, Rtc};
+use mindset::{card, Config, Machine, RomSet, Rtc};
 
 pub struct Web {
     m: Machine,
@@ -104,6 +106,8 @@ pub extern "C" fn power_on(w: &mut Web, rate: u32, stereo: bool, ram_kb: u32) ->
     let old = &mut w.m.board;
     new.board.fdc.drives = std::mem::take(&mut old.fdc.drives);
     std::mem::swap(&mut new.board.carts, &mut old.carts);
+    std::mem::swap(&mut new.board.ide, &mut old.ide);
+    new.board.ide.reset(0);
     new.board.keys.mouse_on_a = old.keys.mouse_on_a;
     new.board.audio.set_rate(rate);
     w.m = new;
@@ -198,6 +202,64 @@ pub extern "C" fn eject_cartridge(w: &mut Web, slot: usize) {
     c.data.fill(0);
     c.upper = None;
     c.rom_loaded = false;
+}
+
+fn put_card(w: &mut Web, data: Vec<u8>) {
+    let ide = &mut w.m.board.ide;
+    ide.chs = default_chs((data.len() / 512) as u32);
+    ide.disk = Some(HardDisk::new(data, false));
+    ide.reset(0);
+}
+
+/// Put the raw image in the buffer into the CompactFlash module. The Mindset
+/// finds it at the next power-on. False if it has no whole sectors.
+#[no_mangle]
+pub extern "C" fn insert_card(w: &mut Web) -> bool {
+    let d = std::mem::take(&mut w.input);
+    let good = !d.is_empty() && d.len().is_multiple_of(512);
+    if good {
+        put_card(w, d);
+    }
+    good
+}
+
+/// Put in a blank, formatted card. False if there is none of this size.
+#[no_mangle]
+pub extern "C" fn new_card(w: &mut Web, mb: u32) -> bool {
+    let good = card::SIZES.contains(&mb);
+    if good {
+        put_card(w, card::blank(mb));
+    }
+    good
+}
+
+#[no_mangle]
+pub extern "C" fn eject_card(w: &mut Web) {
+    w.m.board.ide.disk = None;
+}
+
+/// Has the Mindset written to the card since it was put in or saved?
+#[no_mangle]
+pub extern "C" fn card_changed(w: &Web) -> bool {
+    w.m.board.ide.disk.as_ref().is_some_and(|d| d.dirty)
+}
+
+#[no_mangle]
+pub extern "C" fn card_len(w: &Web) -> usize {
+    w.m.board.ide.disk.as_ref().map_or(0, |d| d.data.len())
+}
+
+/// The card itself, [`card_len`] bytes, to save it: it can be too big for
+/// another copy.
+#[no_mangle]
+pub extern "C" fn read_card(w: &mut Web) -> *const u8 {
+    match &mut w.m.board.ide.disk {
+        Some(d) => {
+            d.dirty = false;
+            d.data.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
 }
 
 /// A key by its place in the keyboard's matrix, see `keyboard::keys`.

@@ -24,6 +24,25 @@ fn files_go_in_and_out() {
     type_char(&mut w, 0xD800);
 }
 
+/// A card stays in over a restart, and comes out as it went in.
+#[test]
+fn cards_go_in_and_out() {
+    let mut w = Web::new();
+    w.give(&[1; 700]);
+    assert!(!insert_card(&mut w) && card_len(&w) == 0);
+    w.give(&[]);
+    assert!(!insert_card(&mut w) && read_card(&mut w).is_null());
+    assert!(!new_card(&mut w, 32) && new_card(&mut w, 1));
+    assert_eq!(card_len(&w), 1_032_192);
+    w.give(&[9; 1024]);
+    assert!(insert_card(&mut w) && !card_changed(&w));
+    w.give(&vec![0; 0x9800]);
+    assert!(power_on(&mut w, 48000, true, 0));
+    assert_eq!(card_len(&w), 1024);
+    eject_card(&mut w);
+    assert_eq!(card_len(&w), 0);
+}
+
 #[test]
 fn boots_and_keeps_disks() {
     let path = std::env::var("MINDSET_BOOT_ROM").unwrap_or_else(|_| {

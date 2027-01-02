@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod board;
+pub mod card;
 pub mod cart;
 pub mod composite;
 pub mod debug;
