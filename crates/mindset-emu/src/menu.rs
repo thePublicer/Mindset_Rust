@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mindset::vdp::{H_VIS, V_VIS};
 
-use crate::{serial, settings, states, Args, CF_SLOT};
+use crate::{card, serial, settings, states, Args, CF_SLOT};
 
 pub enum Action {
     None,
@@ -120,6 +120,8 @@ pub enum Item {
     Baud,
     CartNvram(usize),
     Restart,
+    /// Make a blank CompactFlash card in this folder.
+    NewCard,
     /// File list: nothing in this slot, the parent folder, or an entry.
     NoFile,
     Parent,
@@ -154,6 +156,8 @@ pub struct Menu {
     dir: PathBuf,
     entries: Vec<Entry>,
     all_files: bool,
+    /// Size of a new CompactFlash card in MB.
+    card_mb: u32,
     message: String,
     /// A floppy whose unsaved changes the user was warned about.
     confirm: Option<usize>,
@@ -195,6 +199,7 @@ impl Menu {
             dir: PathBuf::new(),
             entries: Vec::new(),
             all_files: false,
+            card_mb: 16,
             message: String::new(),
             confirm: None,
             sound,
@@ -566,6 +571,10 @@ impl Menu {
                 if let Some(n) = none {
                     v.push(row(n, String::new(), Item::NoFile));
                 }
+                if pick == Pick::Cf {
+                    let size = format!("{} MB", self.card_mb);
+                    v.push(row("New blank card here", size, Item::NewCard));
+                }
                 if self.dir.parent().is_some() {
                     v.push(row("../", String::new(), Item::Parent));
                 }
@@ -705,6 +714,19 @@ impl Menu {
             Item::Quit => return Action::Quit,
             Item::Restart => return Action::Restart,
             Item::NoFile => return self.chosen(None),
+            Item::NewCard => {
+                let path = card::free_name(&self.dir);
+                match card::create(&path, self.card_mb) {
+                    Ok(()) => {
+                        let made = format!("Made {}, without DOS.", name_of(&path));
+                        let action = self.chosen(Some(path));
+                        let more = std::mem::take(&mut self.message);
+                        self.say(format!("{made} {more}"));
+                        return action;
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
             Item::Parent => {
                 if let (Page::Files(p), Some(up)) = (self.page, self.dir.parent()) {
                     let (up, from) = (up.to_path_buf(), self.dir.clone());
@@ -787,6 +809,10 @@ impl Menu {
                     self.message = "Its files are lost on restart and on exit.".into();
                 }
                 false
+            }
+            Item::NewCard => {
+                self.card_mb = step(&card::SIZES, self.card_mb, dir, wrap);
+                return Action::None;
             }
             Item::CfSlot => {
                 let taken = a.taken_slots();
@@ -1138,6 +1164,7 @@ impl Menu {
             Page::Files(Pick::Genlock) if !self.all_files => {
                 "PNG or 752x480 RGB24 video. Enter: choose  Tab: all"
             }
+            Page::Files(Pick::Cf) if self.sel == 1 => "Left/Right: size  Enter: make it  Esc: back",
             Page::Files(_) if self.all_files => "Enter: choose  Tab: known types only  Esc: back",
             Page::Files(_) => "Enter: choose  Tab: show all files  Esc: back",
             Page::Display => "Left/Right: change  Esc: back. Machine is running.",
@@ -1384,6 +1411,36 @@ mod tests {
     }
 
     #[test]
+    fn blank_card_goes_into_the_slot() {
+        let dir = std::env::temp_dir().join(format!("mindset-newcard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m = menu(&["--cf-chs", "612,4,17", "--cf", "/a.img"]);
+        m.go(Page::Machine, 0);
+        go(&mut m, "CompactFlash");
+        m.key(Key::Enter);
+        m.list(dir.clone(), Pick::Cf);
+        go(&mut m, "New blank card");
+        m.key(Key::Right);
+        assert_eq!(value(&m, "New blank card here"), "16 MB"); // the largest
+        for _ in 0..9 {
+            m.key(Key::Left);
+        }
+        assert_eq!(value(&m, "New blank card here"), "1 MB");
+        assert!(matches!(m.key(Key::Enter), Action::None));
+        let made = dir.join("mindset-card.img");
+        assert_eq!(m.args.cf.as_ref(), Some(&made));
+        assert!(made.exists() && m.args.cf_chs.is_none() && m.pending());
+        assert_eq!(m.page, Page::Machine);
+        assert!(m.message.starts_with("Made mindset-card.img") && m.message.contains(NEEDS_XTIDE));
+        // A folder that isn't there: the card in the slot stays.
+        std::fs::remove_dir_all(&dir).unwrap();
+        m.go(Page::Files(Pick::Cf), 1);
+        m.key(Key::Enter);
+        assert!(m.page == Page::Files(Pick::Cf) && !m.message.is_empty());
+        assert_eq!(m.args.cf, Some(made));
+    }
+
+    #[test]
     fn rs232_cable_is_live_and_the_module_is_not() {
         let mut m = menu(&[]);
         m.go(Page::Serial, 0);
@@ -1513,6 +1570,7 @@ mod tests {
             Page::Serial,
             Page::Cart(0),
             Page::Files(Pick::Bios),
+            Page::Files(Pick::Cf),
         ];
         for (n, p) in pages.into_iter().enumerate() {
             m.go(p, 1);
@@ -1522,6 +1580,10 @@ mod tests {
                     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
                     Pick::Bios,
                 );
+            }
+            if p == Page::Files(Pick::Cf) {
+                m.list(PathBuf::from(env!("CARGO_MANIFEST_DIR")), Pick::Cf);
+                m.sel = 1;
             }
             if p == Page::Machine {
                 m.key(Key::Right);

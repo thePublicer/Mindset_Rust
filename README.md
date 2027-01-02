@@ -181,9 +181,11 @@ of XTIDE Universal BIOS as a cartridge. Nobody has built such a module yet:
 ```
 
 `--cf-slot 0-5` picks the rear slot (default 4) and `--cf-chs c,h,s` the geometry that the card reports
-(default 16 heads, 63 sectors). `perl Tools/mindsetcf.pl --blank card.img` in
-[XTIDE_Mindset](https://github.com/thePublicer/XTIDE_Mindset) makes a blank, formatted image for any geometry, and
-converts images of SASI disks, whose boot sectors are made for another one. The image
+(default 16 heads, 63 sectors). Both menus make blank, formatted cards of 1 to
+16 MB (Machine > CompactFlash Card > New Blank Card; in the window, "New blank card here" in the card's file list).
+Add DOS from your own floppy: press A while the cartridge looks for drives, then type `A:`, `SYS C:` and
+`COPY COMMAND.COM C:`. `mindsetcf.pl` in [XTIDE_Mindset](https://github.com/thePublicer/XTIDE_Mindset) makes the same
+blank cards, and converts images of SASI disks, whose boot sectors are made for another geometry. The image
 is written back on exit if it changed. Both menus have the card and its slot under Machine; the geometry is
 an option only, and choosing another card in a menu sets it back to the default.
 

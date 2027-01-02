@@ -13,6 +13,8 @@ use mindset::{Config, Machine, Model, RomSet, Rtc};
 #[cfg(feature = "gamepad")]
 mod gamepad;
 #[cfg(feature = "window")]
+mod card;
+#[cfg(feature = "window")]
 mod debug;
 #[cfg(feature = "window")]
 mod menu;

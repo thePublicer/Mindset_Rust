@@ -5,7 +5,7 @@
 //! goes to AppKit and user32 directly. Elsewhere there is no bar.
 
 use crate::menu::{Item, Menu, Pick};
-use crate::serial;
+use crate::{card, serial};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
@@ -20,6 +20,8 @@ pub enum Cmd {
     Ram(Option<u32>),
     HdType(Option<u8>),
     CfSlot(u8),
+    /// Make a blank CompactFlash card of this many MB.
+    NewCard(u32),
     Cable(Cable),
     Baud(u32),
     Pause,
@@ -185,6 +187,13 @@ pub fn layout(menu: &Menu, paused: bool) -> Vec<(&'static str, Vec<Node>)> {
     let cf = vec![
         choose("Image", Pick::Cf),
         clear("Remove", Pick::Cf),
+        Node::Sub(
+            "New Blank Card".into(),
+            card::SIZES
+                .iter()
+                .map(|mb| item(format!("{mb} MB…"), Cmd::NewCard(*mb)))
+                .collect(),
+        ),
         Node::Sub(
             "Rear Slot".into(),
             (0..6)
@@ -418,7 +427,7 @@ impl Bar {
 /// Whether this system has a menu bar and dialogs here.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
-pub use imp::{alert, ask, open_file};
+pub use imp::{alert, ask, open_file, save_file};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -621,17 +630,50 @@ mod imp {
                 if r != 1 {
                     return None;
                 }
-                let url: Obj = msg_send![&*panel, URL];
-                let path: Obj = msg_send![&*url?, path];
-                let path = path?;
-                let c: *const std::ffi::c_char = msg_send![&*path, fileSystemRepresentation];
-                if c.is_null() {
-                    return None;
-                }
-                let bytes = CStr::from_ptr(c).to_bytes().to_vec();
-                Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+                chosen_path(&panel)
             }
         })
+    }
+
+    /// The system's dialog to name a new `.img` file, starting with `path`.
+    pub fn save_file(win: &mut minifb::Window, what: &str, path: &Path) -> Option<PathBuf> {
+        autoreleasepool(|_| {
+            // SAFETY: as in `open_file`; an NSOpenPanel is an NSSavePanel.
+            unsafe {
+                let panel: Obj = msg_send![class(c"NSSavePanel"), savePanel];
+                let panel = panel?;
+                let _: () = msg_send![&*panel, setMessage: text(what).as_deref()];
+                if let Some(d) = path.parent().and_then(|d| string(d.as_os_str())) {
+                    let url: Obj = msg_send![class(c"NSURL"), fileURLWithPath: &*d];
+                    let _: () = msg_send![&*panel, setDirectoryURL: url.as_deref()];
+                }
+                if let Some(n) = path.file_name().and_then(string) {
+                    let _: () = msg_send![&*panel, setNameFieldStringValue: &*n];
+                }
+                let r: isize = msg_send![&*panel, runModal];
+                refocus(win);
+                if r != 1 {
+                    return None;
+                }
+                chosen_path(&panel)
+            }
+        })
+    }
+
+    /// The file chosen in an open or save panel.
+    ///
+    /// # Safety
+    /// `panel` must be an NSSavePanel, on the main thread.
+    unsafe fn chosen_path(panel: &AnyObject) -> Option<PathBuf> {
+        let url: Obj = msg_send![panel, URL];
+        let path: Obj = msg_send![&*url?, path];
+        let path = path?;
+        let c: *const std::ffi::c_char = msg_send![&*path, fileSystemRepresentation];
+        if c.is_null() {
+            return None;
+        }
+        let bytes = CStr::from_ptr(c).to_bytes().to_vec();
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
     }
 
     fn message(win: &mut minifb::Window, title: &str, body: &str, buttons: &[&str]) -> isize {
@@ -726,6 +768,7 @@ mod imp {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(o: *mut OpenFileName) -> i32;
+        fn GetSaveFileNameW(o: *mut OpenFileName) -> i32;
     }
 
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -845,10 +888,32 @@ mod imp {
     ) -> Option<PathBuf> {
         // OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
         const FLAGS: u32 = 0x8 | 0x800 | 0x1000 | 0x4;
+        dialog(win, what, dir, ext, FLAGS, None)
+    }
+
+    /// The system's dialog to name a new `.img` file, starting with `path`.
+    pub fn save_file(win: &mut minifb::Window, what: &str, path: &Path) -> Option<PathBuf> {
+        // OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY. It doesn't
+        // offer to replace a file, because that is refused.
+        const FLAGS: u32 = 0x8 | 0x800 | 0x4;
+        dialog(win, what, path.parent()?, &["img"], FLAGS, path.file_name())
+    }
+
+    /// Open a file, or save one if there is a `name` to start with.
+    fn dialog(
+        win: &mut minifb::Window,
+        what: &str,
+        dir: &Path,
+        ext: &[&str],
+        flags: u32,
+        name: Option<&OsStr>,
+    ) -> Option<PathBuf> {
         let known = format!("*.{}", ext.join(";*."));
         let filter = wide(format!("{known}\0{known}\0All files\0*.*\0"));
         let (dir, what) = (wide(dir), wide(what));
-        let mut file = vec![0u16; 4096];
+        let def_ext = wide(ext[0]);
+        let mut file = name.map(wide).unwrap_or_default();
+        file.resize(4096, 0);
         let mut o = OpenFileName {
             size: std::mem::size_of::<OpenFileName>() as u32,
             owner: win.get_window_handle(),
@@ -863,10 +928,10 @@ mod imp {
             max_title: 0,
             initial_dir: dir.as_ptr(),
             title: what.as_ptr(),
-            flags: FLAGS,
+            flags,
             file_offset: 0,
             file_extension: 0,
-            def_ext: null(),
+            def_ext: if name.is_some() { def_ext.as_ptr() } else { null() },
             cust_data: 0,
             hook: null(),
             template: null(),
@@ -875,7 +940,14 @@ mod imp {
             flags_ex: 0,
         };
         // SAFETY: a filled-in OPENFILENAMEW whose buffers outlive the call.
-        if unsafe { GetOpenFileNameW(&mut o) } == 0 {
+        let done = unsafe {
+            if name.is_some() {
+                GetSaveFileNameW(&mut o)
+            } else {
+                GetOpenFileNameW(&mut o)
+            }
+        };
+        if done == 0 {
             return None;
         }
         let n = file.iter().position(|c| *c == 0).unwrap_or(file.len());
@@ -943,6 +1015,9 @@ mod imp {
     ) -> Option<PathBuf> {
         None
     }
+    pub fn save_file(_win: &mut minifb::Window, _what: &str, _path: &Path) -> Option<PathBuf> {
+        None
+    }
     pub fn alert(_win: &mut minifb::Window, _title: &str, _body: &str) {}
     pub fn ask(_w: &mut minifb::Window, _t: &str, _b: &str, _yes: &str, _no: &str) -> bool {
         false
@@ -993,6 +1068,7 @@ mod tests {
         assert!(find(&v, Cmd::CfSlot(5)).0 && !find(&v, Cmd::CfSlot(4)).0);
         assert!(!find(&v, Cmd::CfSlot(0)).1 && find(&v, Cmd::CfSlot(1)).1);
         assert!(find(&v, Cmd::Clear(Pick::Cf)).1);
+        assert!(card::SIZES.iter().all(|mb| find(&v, Cmd::NewCard(*mb)).1));
     }
 
     #[test]

@@ -489,6 +489,18 @@ pub fn menu_key(k: HK) -> Option<MenuKey> {
 }
 
 /// What a file dialog asks for.
+/// How to make a new card start, for the menu bar's message.
+const ADD_DOS: &str = "\
+Add it from your own MS-DOS floppy. Put the floppy in drive A, restart the \
+Mindset, and press A while the cartridge looks for drives. Then type these \
+lines:
+
+A:
+SYS C:
+COPY COMMAND.COM C:
+
+From then on the Mindset starts from the card.";
+
 fn prompt(p: Pick) -> &'static str {
     match p {
         Pick::Floppy(0) => "Choose a floppy image for drive A",
@@ -547,6 +559,7 @@ fn command(menu: &mut Menu, cmd: Cmd) -> Action {
         Cmd::Save => return Action::Save,
         Cmd::Quit => return Action::Quit,
         Cmd::Pick(_)
+        | Cmd::NewCard(_)
         | Cmd::Pause
         | Cmd::Settings
         | Cmd::Keys
@@ -846,6 +859,20 @@ pub fn run(
                         let dir = menu.folder(p).0;
                         let file = menubar::open_file(&mut win, prompt(p), &dir, p.extensions());
                         actions.extend(file.map(|f| menu.put(p, Some(f))));
+                    }
+                    Cmd::NewCard(mb) => {
+                        paused.store(true, Ordering::Release);
+                        let what = format!("Save the blank {mb} MB CompactFlash card as");
+                        let name = crate::card::free_name(&menu.folder(Pick::Cf).0);
+                        if let Some(f) = menubar::save_file(&mut win, &what, &name) {
+                            match crate::card::create(&f, mb) {
+                                Ok(()) => {
+                                    actions.push(menu.put(Pick::Cf, Some(f)));
+                                    menubar::alert(&mut win, "The card has no DOS yet", ADD_DOS);
+                                }
+                                Err(e) => menubar::alert(&mut win, "That didn't work", &e),
+                            }
+                        }
                     }
                     Cmd::Keys => {
                         paused.store(true, Ordering::Release);
